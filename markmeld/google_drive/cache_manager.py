@@ -73,6 +73,7 @@ class CloudCacheManager:
         "csv": "csv",  # CSV data files
         "fig": "fig",  # Cached figure source files (SVG, etc.)
         "bib": "bib",  # Bibliography files
+        "sheets": "sheets",  # Google Sheets exported as CSV by fetch_document
     }
 
     def __init__(self, cache_root: str | Path = ".cache", create_dirs: bool = True) -> None:

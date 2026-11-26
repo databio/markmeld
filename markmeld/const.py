@@ -35,6 +35,9 @@ AUTHORMARK_ALLOWED_META_KEYS = frozenset(
 # Sub-directory of the cache root holding project-level files shared by every
 # target, such as the Drive bibliography (`<cache_root>/_project/bib/`).
 PROJECT_CACHE_SUBDIR = "_project"
+# Remote sources (a URL in md_files or jinja_template), saved by fetch_target
+# under <cache_root>/_remote/<sha256 of the url> for an offline build.
+REMOTE_CACHE_SUBDIR = "_remote"
 
 # Target key naming where the `bibliography` file comes from. markmeld acts only on
 # BIB_SOURCE_GDRIVE; other values (e.g. sciquill's "lumenoia") are ignored.

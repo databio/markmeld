@@ -1,4 +1,5 @@
 import datetime
+import hashlib
 import logging
 import os
 import re
@@ -28,6 +29,7 @@ from .const import (
     EXTRACT_TITLE_KEY,
     GOOGLE_DOC_TARGET_TYPE,
     GOOGLE_DOCS_KEY,
+    REMOTE_CACHE_SUBDIR,
     TARGET_TYPE_KEY,
 )
 from .exceptions import *
@@ -44,6 +46,23 @@ MD_CONTENT_KEY = "md_content"
 YAML_CONTENT_KEY = "yaml_content"
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def remote_cache_path(remote_cache: str | Path, url: str) -> Path:
+    """Where ``fetch_target`` keeps a URL source: ``<remote_cache>/<sha256 of url>``."""
+    return Path(remote_cache) / hashlib.sha256(url.encode("utf-8")).hexdigest()
+
+
+def read_cached_url(remote_cache: str | Path, url: str) -> str:
+    """Read a URL source from the fetch cache; never touch the network.
+
+    Raises:
+        OfflineError: ``fetch_target`` never saved this URL.
+    """
+    path = remote_cache_path(remote_cache, url)
+    if not path.exists():
+        raise OfflineError(f"{url} is not in the cache (it was never fetched)")
+    return path.read_text(encoding="utf-8")
 
 
 class MarkdownResult(NamedTuple):
@@ -363,6 +382,7 @@ def process_data(
     frontmatter_overrides: dict[str, Any] | None = None,
     extract_sections: dict[str, list] | None = None,
     extract_title: bool = False,
+    remote_cache: str | None = None,
 ) -> dict[str, Any]:
     """Process a data block and extract metadata from all sources.
 
@@ -391,6 +411,9 @@ def process_data(
             source; frontmatter values take precedence.
         extract_title: If True, extract the first H1 heading as the ``title``
             variable. Off by default. Frontmatter ``title`` takes precedence.
+        remote_cache: Offline builds only. A URL in ``md_files`` is read from
+            this folder (filled by ``fetch_target``), never from the network,
+            and ``remote_notes`` are refused.
 
     Returns:
         Dictionary containing processed data including:
@@ -448,6 +471,8 @@ def process_data(
     if YAML_FILES_KEY in data_block and data_block[YAML_FILES_KEY]:
         yaml_files.update(data_block[YAML_FILES_KEY])
     if REMOTE_NOTES_KEY in data_block and data_block[REMOTE_NOTES_KEY]:
+        if remote_cache is not None:
+            raise OfflineError("remote_notes cannot be read in an offline build")
         remote_notes.update(data_block[REMOTE_NOTES_KEY])
         apih = APIHandler()
     if MD_CONTENT_KEY in data_block and data_block[MD_CONTENT_KEY]:
@@ -461,7 +486,9 @@ def process_data(
         if not v:
             data[k] = v
             continue
-        if is_url(v):  # Do url stuff
+        if is_url(v) and remote_cache is not None:
+            p = frontmatter.loads(read_cached_url(remote_cache, v))
+        elif is_url(v):  # Do url stuff
             import requests
 
             response = requests.get(v)
@@ -667,7 +694,20 @@ def assess_variable_matches(template_source: str, provided_vars: dict) -> dict:
     }
 
 
-def load_template(cfg: dict[str, Any]) -> Template | None:
+def resolve_jinja_template_path(cfg: dict[str, Any]) -> str | None:
+    """The ``jinja_template`` a config names, as an absolute path or a URL."""
+    if "jinja_template" not in cfg or not cfg["jinja_template"]:
+        return None
+    root = cfg["mm_templates"] if "mm_templates" in cfg else None
+    from .utilities import MyTemplate
+
+    substituted = MyTemplate(cfg["jinja_template"]).safe_substitute(**cfg)
+    if os.path.isabs(substituted):
+        return substituted
+    return make_abspath(substituted, cfg["_cfg_file_path"], root)
+
+
+def load_template(cfg: dict[str, Any], remote_cache: str | None = None) -> Template | None:
     """Load a Jinja2 template from a file or URL.
 
     Reads the jinja_template path from configuration and loads the template
@@ -676,6 +716,8 @@ def load_template(cfg: dict[str, Any]) -> Template | None:
     Args:
         cfg: Configuration dictionary containing 'jinja_template' path and
             optional 'mm_templates' base directory.
+        remote_cache: Offline builds only: read a URL template from this
+            folder (filled by ``fetch_target``), never from the network.
 
     Returns:
         Jinja2 Template object with .source attribute containing raw content,
@@ -685,24 +727,9 @@ def load_template(cfg: dict[str, Any]) -> Template | None:
         Exception: If template file is not found or URL returns an error.
     """
 
-    if "jinja_template" not in cfg or not cfg["jinja_template"]:
+    jinja_tpl = resolve_jinja_template_path(cfg)
+    if jinja_tpl is None:
         return None
-
-    jinja_tpl = None
-    root = cfg["mm_templates"] if "mm_templates" in cfg else None
-
-    # Substitute variables in jinja_template path
-    jinja_template_raw = cfg["jinja_template"]
-    from .utilities import MyTemplate
-
-    jinja_template_substituted = MyTemplate(jinja_template_raw).safe_substitute(**cfg)
-
-    # If it's an absolute path after substitution, use it directly
-    # Otherwise, make it absolute relative to the config file
-    if os.path.isabs(jinja_template_substituted):
-        jinja_tpl = jinja_template_substituted
-    else:
-        jinja_tpl = make_abspath(jinja_template_substituted, cfg["_cfg_file_path"], root)
     _LOGGER.info(f"MM | jinja template: {jinja_tpl}")
     # # if os.path.isfile(cfg["md_template"]):
     # #     jinja_tpl = cfg["md_template"]
@@ -712,7 +739,9 @@ def load_template(cfg: dict[str, Any]) -> Template | None:
     #     jinja_tpl = os.path.join(, cfg["md_template"])
 
     try:
-        if is_url(jinja_tpl):
+        if is_url(jinja_tpl) and remote_cache is not None:
+            jinja_tpl_contents = read_cached_url(remote_cache, jinja_tpl)
+        elif is_url(jinja_tpl):
             import requests
 
             response = requests.get(jinja_tpl)
@@ -1126,14 +1155,20 @@ class MarkdownMelder:
         target_objects: Cache of built Target objects.
     """
 
-    def __init__(self, cfg: dict[str, Any]) -> None:
+    def __init__(self, cfg: dict[str, Any], offline: bool = False) -> None:
         """Initialize a MarkdownMelder instance.
 
         Args:
             cfg: The configuration dictionary from _markmeld.yaml.
+            offline: Build from the cache only. Nothing calls Google, authormark
+                or any URL; everything outside comes from what
+                :meth:`fetch_target` put in ``_cache_root``, and anything
+                missing fails the target with an :class:`OfflineError` message.
+                No credentials are needed.
         """
         _LOGGER.info("Initializing MarkdownMelder...")
         self.cfg = cfg
+        self.offline = offline
         self.target_objects = {}
         # Build citation group lookup: target_name -> group_name
         self._citation_group_map = {}
@@ -1146,7 +1181,13 @@ class MarkdownMelder:
         """Create a GoogleDriveProcessor rooted at this config's cache root."""
         from .google_drive import GoogleDriveProcessor
 
-        return GoogleDriveProcessor(cache_root=self.get_cache_root())
+        return GoogleDriveProcessor(cache_root=self.get_cache_root(), offline=self.offline)
+
+    def _remote_cache(self) -> str | None:
+        """Offline: the folder URL sources are read from. Online: None (live)."""
+        if not self.offline:
+            return None
+        return os.path.join(self.get_cache_root(), REMOTE_CACHE_SUBDIR)
 
     def get_cache_root(self) -> str:
         """
@@ -1222,6 +1263,14 @@ class MarkdownMelder:
         for entry in entries:
             if os.path.isabs(entry):
                 resolved.append(entry)
+                continue
+            if self.offline:
+                cached = gdp.project_bibliography_path(entry)
+                if not cached.exists():
+                    raise OfflineError(
+                        f"Bibliography {Path(entry).name} is not in the cache (it was never fetched)"
+                    )
+                resolved.append(str(cached))
                 continue
             if folder_id is None:
                 folder_id = google_docs.get("folder_id")
@@ -1380,12 +1429,15 @@ class MarkdownMelder:
                 # Per-doc lock: concurrent builds sharing this doc wait here,
                 # then see fresh digests and skip re-conversion.
                 with gdp.cache_manager.doc_lock(doc_id):
-                    result = gdp.process_document_figures(
-                        doc_id,
-                        folder_id,  # reserved folder_id if given; else parent is auto-resolved
-                        skip_unchanged=(not force_refresh),
-                        force_refresh=force_refresh,
-                    )
+                    if self.offline:
+                        result = gdp.convert_document(doc_id)
+                    else:
+                        result = gdp.process_document_figures(
+                            doc_id,
+                            folder_id,  # reserved folder_id if given; else parent is auto-resolved
+                            skip_unchanged=(not force_refresh),
+                            force_refresh=force_refresh,
+                        )
 
                 # Store content using the variable name as the key
                 md_content[var_name] = result["document"]
@@ -1424,6 +1476,8 @@ class MarkdownMelder:
             _LOGGER.info("MM | Google Doc preprocessing complete")
             return tgt
 
+        except OfflineError:
+            raise
         except Exception as e:
             _LOGGER.error(f"Error preprocessing Google Doc: {e}")
             import traceback
@@ -1490,13 +1544,42 @@ class MarkdownMelder:
 
         # Co-locate the authormark cache under the same cache root tree as the
         # google-doc caching, namespaced by 'authormark'.
-        cache_root = self.get_cache_root()
-        authormark_cache_dir = os.path.join(cache_root, "authormark")
-        cache = DirCache(authormark_cache_dir)
+        cache = DirCache(self._authormark_cache_dir())
 
         api_key = tgt.meta.get("authormark_api_key", self.cfg.get("authormark_api_key"))
 
-        client = AuthormarkClient(base_url=base_url, api_key=api_key, cache=cache)
+        if self.offline:
+            from authormark_client import make_key
+
+            entry = cache.get(make_key(base_url, slug))
+            if entry is None:
+                raise OfflineError(
+                    f"authormark author block for '{slug}' is not in the cache (it was never fetched)"
+                )
+            author_data = entry.data
+        else:
+            author_data = self._fetch_authormark_data(
+                AuthormarkClient, cache, base_url, slug, api_key, force_refresh
+            )
+            if author_data is None:
+                return None
+
+        return self._apply_authormark_data(tgt, author_data, slug, base_url)
+
+    def _authormark_cache_dir(self) -> str:
+        return os.path.join(self.get_cache_root(), "authormark")
+
+    @staticmethod
+    def _fetch_authormark_data(
+        client_cls: Any,
+        cache: Any,
+        base_url: str,
+        slug: str,
+        api_key: str | None,
+        force_refresh: bool,
+    ) -> dict | None:
+        """Fetch a paper's markmeld payload (filling the cache); None on failure."""
+        client = client_cls(base_url=base_url, api_key=api_key, cache=cache)
         try:
             try:
                 # use_cache=False forces a full fetch (and refreshes the cache),
@@ -1524,7 +1607,12 @@ class MarkdownMelder:
                     return None
         finally:
             client.close()
+        return author_data
 
+    def _apply_authormark_data(
+        self, tgt: Target, author_data: Any, slug: str, base_url: str
+    ) -> Target | None:
+        """Inject an authormark payload into the target (see preprocess_authormark)."""
         if not isinstance(author_data, dict) or not author_data:
             _LOGGER.error(f"authormark returned no usable author data for slug '{slug}'.")
             return None
@@ -1603,13 +1691,16 @@ class MarkdownMelder:
         ``citation_source.md`` is always the exact text that was just fetched.
         """
         with gdp.cache_manager.doc_lock(doc_id):
-            content = gdp.download_doc(
-                doc_id,
-                clean=True,
-                parse_frontmatter=False,
-                update_figure_paths=False,
-                force_refresh=force_refresh,
-            )
+            if self.offline:
+                content = gdp.cached_doc_text(doc_id)
+            else:
+                content = gdp.download_doc(
+                    doc_id,
+                    clean=True,
+                    parse_frontmatter=False,
+                    update_figure_paths=False,
+                    force_refresh=force_refresh,
+                )
             out = Path(self.get_cache_root()).resolve() / doc_id / "citation_source.md"
             out.parent.mkdir(parents=True, exist_ok=True)
             tmp = atomic_replace_target(out)
@@ -1685,6 +1776,8 @@ class MarkdownMelder:
                     try:
                         gdp = gdp or self._gdrive_processor()
                         add(self._gdoc_citation_source(gdp, doc_id, force_refresh))
+                    except OfflineError:
+                        raise
                     except Exception as e:
                         raise TargetError(
                             f"Citation group '{group_name}': could not fetch Google Doc "
@@ -1834,6 +1927,177 @@ class MarkdownMelder:
 
         return stdout.decode("utf-8", errors="replace")
 
+    # ------------------------------------------------------------------
+    # Fetch: every outside call of a build, and nothing else
+    # ------------------------------------------------------------------
+
+    def fetch_target(self, target_name: str, force_refresh: bool = False) -> list[str]:
+        """Fill the cache with everything outside that building a target reads.
+
+        Walks the target, its ``prebuild`` and ``postbuild`` targets (and
+        theirs), and its citation-group siblings. For each it runs only the
+        steps that need the network or credentials: every Google Doc and its
+        figures (:meth:`GoogleDriveProcessor.fetch_document`), the
+        ``bib_source: gdrive`` bibliography, the authormark payload, and any
+        URL in ``md_files`` or ``jinja_template`` (saved under
+        ``<cache_root>/_remote/``). Nothing is converted or rendered, so an
+        offline melder (``MarkdownMelder(cfg, offline=True)``) can then build
+        from this cache with no network.
+
+        Returns:
+            One line per thing fetched, for a build log.
+
+        Raises:
+            FetchError: A source failed and there is no cached copy to use.
+        """
+        if self.offline:
+            raise FetchError("an offline melder cannot fetch")
+        fetched: list[str] = []
+        fetched_docs: set[str] = set()
+        text_docs: set[str] = set()
+        seen: set[str] = set()
+        gdp_box: list[Any] = []
+
+        def gdp() -> Any:
+            if not gdp_box:
+                gdp_box.append(self._gdrive_processor())
+            return gdp_box[0]
+
+        targets = self.cfg.get("targets", {})
+        queue = [target_name]
+        while queue:
+            name = queue.pop(0)
+            if name in seen or name not in targets:
+                continue
+            seen.add(name)
+            tgt = Target(self.cfg, name)
+            force = force_refresh or bool(tgt.meta.get("force_refresh", False))
+            self._fetch_one_target(tgt, gdp, fetched_docs, force, fetched)
+            for key in ("prebuild", "postbuild"):
+                queue.extend(tgt.meta.get(key) or [])
+
+            group = self._citation_group_map.get(name)
+            for sibling in self.cfg["citation_groups"][group] if group else []:
+                if sibling not in targets:
+                    continue
+                meta = Target(self.cfg, sibling).meta
+                if meta.get(TARGET_TYPE_KEY) != GOOGLE_DOC_TARGET_TYPE:
+                    continue
+                for var, doc_id in ((meta.get("data") or {}).get(GOOGLE_DOCS_KEY) or {}).items():
+                    if var == "folder_id" or not isinstance(doc_id, str) or not doc_id:
+                        continue
+                    if doc_id in fetched_docs or doc_id in text_docs:
+                        continue
+                    text_docs.add(doc_id)
+                    try:
+                        with gdp().cache_manager.doc_lock(doc_id):
+                            gdp().fetch_doc_text(doc_id, force_refresh=force)
+                    except Exception as e:
+                        raise FetchError(
+                            f"Citation group: could not fetch Google Doc {doc_id} "
+                            f"of '{sibling}': {e}"
+                        ) from e
+                    fetched.append(f"Google Doc {doc_id} (citation source for {name})")
+        return fetched
+
+    def _fetch_one_target(
+        self,
+        tgt: Target,
+        gdp: Any,
+        fetched_docs: set[str],
+        force_refresh: bool,
+        fetched: list[str],
+    ) -> None:
+        """Run the outside steps of one target (see :meth:`fetch_target`)."""
+        name = tgt.target_name
+        data = tgt.meta.get("data") or {}
+
+        if tgt.meta.get(TARGET_TYPE_KEY) == GOOGLE_DOC_TARGET_TYPE:
+            google_docs = data.get(GOOGLE_DOCS_KEY)
+            if isinstance(google_docs, dict) and google_docs:
+                if tgt.meta.get(BIB_SOURCE_KEY) == BIB_SOURCE_GDRIVE:
+                    if not self._fetch_drive_bibliography(tgt, gdp(), google_docs, force_refresh):
+                        raise FetchError(
+                            f"Target '{name}': the Drive bibliography could not be fetched"
+                        )
+                    fetched.append(f"Drive bibliography for {name}")
+                folder_id = google_docs.get("folder_id")
+                for var, doc_id in google_docs.items():
+                    if var == "folder_id" or not isinstance(doc_id, str) or not doc_id:
+                        continue
+                    if doc_id in fetched_docs:
+                        continue
+                    fetched_docs.add(doc_id)
+                    try:
+                        with gdp().cache_manager.doc_lock(doc_id):
+                            res = gdp().fetch_document(
+                                doc_id, folder_id, force_refresh=force_refresh
+                            )
+                    except Exception as e:
+                        raise FetchError(f"Google Doc '{var}' ({doc_id}): {e}") from e
+                    r = res.get("results", {})
+                    line = (
+                        f"Google Doc {var} ({doc_id}): {len(r.get('downloaded', []))} figure(s) "
+                        f"downloaded, {len(r.get('unchanged', []))} unchanged"
+                    )
+                    if r.get("missing"):
+                        line += f", not in Drive: {', '.join(r['missing'])}"
+                    if r.get("failed"):
+                        line += f", failed: {', '.join(r['failed'])}"
+                    fetched.append(line)
+
+        if AUTHORMARK_KEY in tgt.meta or AUTHORMARK_KEY in self.cfg:
+            fetched.append(self._fetch_authormark(tgt, force_refresh))
+
+        urls = [v for v in (data.get(MD_FILES_KEY) or {}).values() if v and is_url(str(v))]
+        try:
+            template = resolve_jinja_template_path(tgt.meta)
+        except Exception:
+            template = None
+        if template and is_url(template):
+            urls.append(template)
+        for url in urls:
+            self._fetch_url(url)
+            fetched.append(f"URL {url}")
+
+    def _fetch_authormark(self, tgt: Target, force_refresh: bool) -> str:
+        try:
+            from authormark_client import AuthormarkClient, DirCache
+        except ImportError as e:
+            raise FetchError(f"authormark is set but authormark-client is not installed: {e}")
+        slug_or_url = tgt.meta.get(AUTHORMARK_KEY, self.cfg.get(AUTHORMARK_KEY))
+        try:
+            base_url, slug = resolve_authormark_source(slug_or_url, self.cfg)
+        except ValueError as e:
+            raise FetchError(f"Invalid authormark configuration: {e}")
+        api_key = tgt.meta.get("authormark_api_key", self.cfg.get("authormark_api_key"))
+        data = self._fetch_authormark_data(
+            AuthormarkClient,
+            DirCache(self._authormark_cache_dir()),
+            base_url,
+            slug,
+            api_key,
+            force_refresh,
+        )
+        if data is None:
+            raise FetchError(f"authormark author block for '{slug}' could not be fetched")
+        return f"authormark {slug}"
+
+    def _fetch_url(self, url: str) -> None:
+        import requests
+
+        response = requests.get(url, timeout=60)
+        if response.status_code != 200:
+            raise FetchError(f"{url}: HTTP {response.status_code}")
+        dest = remote_cache_path(os.path.join(self.get_cache_root(), REMOTE_CACHE_SUBDIR), url)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = atomic_replace_target(dest)
+        try:
+            tmp.write_text(response.text, encoding="utf-8")
+            os.replace(tmp, dest)
+        finally:
+            tmp.unlink(missing_ok=True)
+
     def build_target(
         self,
         target_name: str,
@@ -1851,6 +2115,10 @@ class MarkdownMelder:
         special target types (e.g., Google Doc), runs prebuilds, melds inputs,
         renders templates, executes commands, and runs postbuilds.
 
+        An offline melder reads everything outside from the cache that
+        :meth:`fetch_target` filled; when something is missing the target
+        fails (returns None) and the log names what was never fetched.
+
         Args:
             target_name: Name of the target to build.
             print_only: If True, render template but don't run command.
@@ -1866,8 +2134,32 @@ class MarkdownMelder:
             Target object with build results, dict of Target objects for loop
             targets (keyed by iteration index), or None if preprocessing fails.
         """
-        from pathlib import Path
+        try:
+            return self._build_target(
+                target_name,
+                print_only=print_only,
+                vardump=vardump,
+                report=report,
+                input_file=input_file,
+                output_file=output_file,
+                vardata=vardata,
+                force_refresh=force_refresh,
+            )
+        except OfflineError as e:
+            _LOGGER.error(f"MM | Offline build of '{target_name}' failed: {e}")
+            return None
 
+    def _build_target(
+        self,
+        target_name: str,
+        print_only: bool,
+        vardump: bool,
+        report: bool,
+        input_file: str | None,
+        output_file: str | None,
+        vardata: list[str] | None,
+        force_refresh: bool,
+    ) -> Target | dict[int, Target] | None:
         tgt = Target(self.cfg, target_name, vardata=vardata)
         _LOGGER.info(
             f"MM | Building target: {tgt.target_name} from file {tgt.meta['_cfg_file_path']}"
@@ -2257,6 +2549,7 @@ class MarkdownMelder:
                 frontmatter_overrides=frontmatter_overrides,
                 extract_sections=extract_sections,
                 extract_title=extract_title,
+                remote_cache=self._remote_cache(),
             )
         else:
             processed_data_block = process_data(
@@ -2266,6 +2559,7 @@ class MarkdownMelder:
                 frontmatter_overrides=frontmatter_overrides,
                 extract_sections=extract_sections,
                 extract_title=extract_title,
+                remote_cache=self._remote_cache(),
             )
         _LOGGER.debug("processed_data_block: %s", processed_data_block)
         data_copy.update(processed_data_block)
@@ -2315,7 +2609,7 @@ class MarkdownMelder:
             )
 
         if "jinja_template" in target.meta and target.meta["jinja_template"]:
-            tpl = load_template(target.meta)
+            tpl = load_template(target.meta, remote_cache=self._remote_cache())
         else:
             # cmd_data["jinja_template"] = None
             tpl = make_template(tpl_generic)

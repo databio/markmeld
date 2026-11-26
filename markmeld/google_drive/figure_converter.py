@@ -3,11 +3,10 @@
 This module handles conversion of various figure formats to PDF:
 - SVG to PDF (via inkscape)
 - CSV to PDF (via table_pdf_builder)
-- Google Sheets to PDF (via table_pdf_builder)
+- Google Sheets to PDF (from the CSV the fetch step exported)
 - Direct PDF downloads (passthrough)
 """
 
-import io
 import logging
 import re
 from pathlib import Path
@@ -54,7 +53,6 @@ class FigureConverter:
 
     Attributes:
         cache_manager: CloudCacheManager instance for cache operations.
-        drive_service: Google Drive API service instance.
         inkscape_command: Path to inkscape executable.
         default_table_params: Default parameters for table formatting.
 
@@ -69,10 +67,10 @@ class FigureConverter:
 
         Args:
             cache_manager: CloudCacheManager instance for cache operations.
-            drive_service: Google Drive API service instance (for Sheets).
+            drive_service: Unused; conversion never calls Google (the fetch
+                step downloads everything first).
         """
         self.cache_manager = cache_manager
-        self.drive_service = drive_service
         self.inkscape_command = "inkscape"
 
         # Default table parameters
@@ -129,8 +127,6 @@ class FigureConverter:
                 success = self.convert_svg(source_path, output_path)
             elif figure_type == "csv":
                 success = self.convert_csv(source_path, output_path, params)
-            elif figure_type == "sheet":
-                success = self._convert_gsheet(source_path, output_path, params, file_info)
             else:
                 _LOGGER.warning(f"Unsupported figure type: {figure_type}")
                 return None
@@ -268,101 +264,30 @@ class FigureConverter:
         """Convert CSV to PDF using weasyprint. Delegates to shared helper."""
         return _shared_convert_csv(csv_path, output_path, params)
 
-    def _convert_gsheet(
-        self,
-        sheet_url: str,
-        output_path: Path,
-        params: dict[str, Any],
-        file_info: dict | None = None,
-    ) -> bool:
-        """Convert Google Sheet to PDF.
+    def convert_sheet_csv(self, csv_path: str, output_path: Path, params: dict[str, Any]) -> bool:
+        """Draw a Google Sheet, already exported to CSV by the fetch step, as a PDF table.
 
         Args:
-            sheet_url: Google Sheets URL or ID.
+            csv_path: The Sheet's CSV export in the cache.
             output_path: Path for output PDF.
             params: Table formatting parameters.
-            file_info: Optional file metadata from Google Drive.
 
         Returns:
             True if successful, False otherwise.
         """
         try:
-            # Ensure output directory exists
+            import pandas as pd
+
             output_path.parent.mkdir(parents=True, exist_ok=True)
-
-            # Extract sheet ID from URL
-            if "docs.google.com" in sheet_url:
-                sheet_id = sheet_url.split("/d/")[1].split("/")[0]
-            else:
-                sheet_id = sheet_url
-
-            # Get worksheet name from parameters if specified
-            worksheet = params.get("worksheet", None)
-
-            # Download sheet data using Drive API
-            df = self._download_sheet_as_dataframe(sheet_id, worksheet)
-
-            if df is None:
-                _LOGGER.error(f"Failed to download Google Sheet: {sheet_id}")
-                return False
-
-            # Prepare parameters
+            df = pd.read_csv(csv_path).dropna(how="all")
             table_params = self._prepare_table_parameters(params, df)
-
-            # Convert to PDF
             self._df_to_pdf(df, str(output_path), **table_params)
-
             out_rel = "/".join(output_path.parts[-2:])
-            _LOGGER.info(f"  Converted: Google Sheet {sheet_id} -> {out_rel}")
+            _LOGGER.info(f"  Converted: Google Sheet {Path(csv_path).stem} -> {out_rel}")
             return True
-
         except Exception as e:
             _LOGGER.error(f"Error converting Google Sheet to PDF: {e}")
             return False
-
-    def _download_sheet_as_dataframe(
-        self, sheet_id: str, worksheet: str | None = None
-    ) -> Any | None:
-        """Download Google Sheet as pandas DataFrame using Drive API.
-
-        Args:
-            sheet_id: Google Sheet ID.
-            worksheet: Optional worksheet name.
-
-        Returns:
-            pandas DataFrame or None if failed.
-        """
-        if not self.drive_service:
-            _LOGGER.error("Drive service not available for Sheet download")
-            return None
-
-        try:
-            import pandas as pd
-            from googleapiclient.http import MediaIoBaseDownload
-
-            # Export sheet as CSV using Drive API
-            request = self.drive_service.files().export_media(fileId=sheet_id, mimeType="text/csv")
-
-            # Download into memory
-            file_content = io.BytesIO()
-            downloader = MediaIoBaseDownload(file_content, request)
-            done = False
-
-            while not done:
-                status, done = downloader.next_chunk()
-
-            # Parse CSV content
-            file_content.seek(0)
-            df = pd.read_csv(file_content)
-
-            # Clean empty rows
-            df = df.dropna(how="all")
-
-            return df
-
-        except Exception as e:
-            _LOGGER.error(f"Error downloading Google Sheet: {e}")
-            return None
 
     def _prepare_table_parameters(self, params: dict[str, Any], df: Any) -> dict[str, Any]:
         """Prepare table parameters. Delegates to shared helper."""

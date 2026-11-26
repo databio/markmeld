@@ -24,7 +24,7 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 
 from ..const import PROJECT_CACHE_SUBDIR
-from ..exceptions import BibliographyFetchError
+from ..exceptions import BibliographyFetchError, OfflineError
 from ..utilities import sanitize_filename, write_to_file
 from .cache_manager import CloudCacheManager, atomic_replace_target
 from .doc_to_markdown import doc_to_markdown
@@ -89,6 +89,7 @@ class GoogleDriveProcessor:
         cache_root: str | Path = ".cache",
         scopes: list[str] | None = None,
         save_to_disk: bool = True,
+        offline: bool = False,
     ) -> None:
         """Initialize the Google Drive Processor.
 
@@ -98,9 +99,13 @@ class GoogleDriveProcessor:
             cache_root: Root directory for the centralized cache.
             scopes: List of Google API scopes.
             save_to_disk: Whether to save downloaded documents to disk.
+            offline: Work from the cache only. No credentials are read and no
+                Drive or Docs client is made; every method that would call
+                Google raises :class:`OfflineError` instead. ``convert_document``
+                and ``cached_doc_text`` work offline.
 
         Raises:
-            ValueError: If no credentials are provided.
+            ValueError: If no credentials are provided (and not offline).
 
         Note:
             Credentials can be provided in three ways (in order of precedence):
@@ -118,9 +123,14 @@ class GoogleDriveProcessor:
         # Track credential source for logging
         self._credentials_source = None
         self._credentials_info = {}
+        self.offline = offline
 
         # Determine credentials source (in order of precedence)
-        if credentials_dict is not None:
+        if offline:
+            self.credentials = None
+            self.credentials_path = None
+            self._credentials_source = "none (offline)"
+        elif credentials_dict is not None:
             # Use provided dictionary directly
             self.credentials = service_account.Credentials.from_service_account_info(
                 credentials_dict, scopes=scopes
@@ -184,9 +194,11 @@ class GoogleDriveProcessor:
         # Initialize cache manager
         self.cache_manager = CloudCacheManager(cache_root)
 
-        # Initialize drive service
-        self.drive_service = build(
-            "drive", "v3", credentials=self.credentials, cache_discovery=False
+        # Initialize drive service (none offline: nothing may call Google)
+        self.drive_service = (
+            None
+            if offline
+            else build("drive", "v3", credentials=self.credentials, cache_discovery=False)
         )
 
         # Initialize figure converter
@@ -221,6 +233,9 @@ class GoogleDriveProcessor:
 
     def _log_credentials_info(self) -> None:
         """Log information about the credentials being used."""
+        if self.offline:
+            _LOGGER.info("Google Drive Processor initialized offline (cache only)")
+            return
         _LOGGER.info(
             f"Google Drive Processor initialized: {self._credentials_info.get('client_email', 'unknown')} ({self._credentials_info.get('project_id', 'unknown')})"
         )
@@ -238,6 +253,11 @@ class GoogleDriveProcessor:
             f")"
         )
 
+    def _require_online(self, what: str) -> None:
+        """Refuse a call to Google in an offline processor."""
+        if self.offline:
+            raise OfflineError(f"{what}: not in the cache, and this build is offline")
+
     # ====================
     # Core Download and Processing
     # ====================
@@ -250,6 +270,7 @@ class GoogleDriveProcessor:
             file_id: The Google Drive file ID.
             destination_path: Local path to save the file.
         """
+        self._require_online(f"Drive file {file_id}")
         request = self.drive_service.files().get_media(fileId=file_id)
 
         # Download to a sibling temp file, then atomically swap it in, so a
@@ -276,6 +297,7 @@ class GoogleDriveProcessor:
             Dict containing file metadata (id, name, mimeType, size, modifiedTime,
             createdTime, owners, md5Checksum, parents).
         """
+        self._require_online(f"Drive metadata of {file_id}")
         file_metadata = (
             self.drive_service.files()
             .get(
@@ -311,6 +333,7 @@ class GoogleDriveProcessor:
         Raises:
             Exception: If update fails due to auth, network, or permission issues.
         """
+        self._require_online(f"Drive update of {file_id}")
         # Convert string content to bytes if needed
         if isinstance(content, str):
             content_bytes = content.encode("utf-8")
@@ -440,6 +463,7 @@ class GoogleDriveProcessor:
         if not force_refresh:
             disk_content = self._load_from_disk(doc_id, changed=has_suggestions)
             if disk_content is not None:
+                self._set_current_doc_file(doc_id, changed=has_suggestions)
                 return disk_content
         else:
             _LOGGER.info("  force_refresh=True - bypassing disk cache, downloading fresh content")
@@ -532,6 +556,7 @@ class GoogleDriveProcessor:
         Returns:
             Markdown string.
         """
+        self._require_online(f"Google Doc {doc_id}")
         if not hasattr(self, "docs_service"):
             self.docs_service = build(
                 "docs", "v1", credentials=self.credentials, cache_discovery=False
@@ -558,6 +583,7 @@ class GoogleDriveProcessor:
         Returns:
             Markdown string with change markers.
         """
+        self._require_online(f"Google Doc {doc_id}")
         # Build Google Docs service if not already available
         if not hasattr(self, "docs_service"):
             self.docs_service = build(
@@ -588,6 +614,7 @@ class GoogleDriveProcessor:
         Returns:
             True if document has suggestions, False otherwise.
         """
+        self._require_online(f"Google Doc {doc_id}")
         try:
             # Build Google Docs service if not already available
             if not hasattr(self, "docs_service"):
@@ -1124,6 +1151,41 @@ class GoogleDriveProcessor:
         except Exception as e:
             _LOGGER.error(f"Error saving to disk: {e}")
 
+    def _set_current_doc_file(self, doc_id: str, changed: bool) -> None:
+        """Point ``metadata.json`` at the variant (plain or ``.changed``) in use.
+
+        An offline build reads the document from the file named here, since it
+        cannot ask Drive for the Doc's name. A download already records it
+        (``_save_to_disk``); this covers a cache hit after the variant changed.
+        """
+        metadata = self.cache_manager.load_metadata(doc_id)
+        stored = (metadata or {}).get("document", {}).get("filename")
+        if stored and stored.endswith(".changed.md") == changed:
+            return
+        doc_path = self._get_doc_path(doc_id, changed=changed)
+        if not metadata or not doc_path.exists():
+            return
+        metadata["document"]["filename"] = doc_path.name
+        metadata["document"]["source_path"] = f"docs/{doc_path.name}"
+        self.cache_manager.save_metadata(doc_id, metadata)
+
+    def cached_doc_path(self, doc_id: str) -> Path:
+        """The cached markdown of a Doc, as last fetched. Never calls Google.
+
+        Raises:
+            OfflineError: The Doc was never fetched into this cache.
+        """
+        metadata = self.cache_manager.load_metadata(doc_id)
+        name = (metadata or {}).get("document", {}).get("filename")
+        path = self.cache_manager.cache_root / doc_id / "docs" / name if name else None
+        if path is None or not path.exists():
+            raise OfflineError(f"Google Doc {doc_id} is not in the cache (it was never fetched)")
+        return path
+
+    def cached_doc_text(self, doc_id: str) -> str:
+        """The cached markdown of a Doc (cleaned, figure paths untouched)."""
+        return self.cached_doc_path(doc_id).read_text(encoding="utf-8")
+
     # ====================
     # SVG Processing
     # ====================
@@ -1225,6 +1287,7 @@ class GoogleDriveProcessor:
             Exception: Drive API errors propagate, so a failed request is never
                 mistaken for a missing file.
         """
+        self._require_online(f"Drive folder {folder_id}")
         filename = Path(file_path).name
         response = (
             self.drive_service.files()
@@ -1290,36 +1353,6 @@ class GoogleDriveProcessor:
             write_to_file(json.dumps(sidecar, indent=2), dest.with_name(f"{name}.drive.json"))
             return {"path": str(dest), "status": "downloaded"}
 
-    def _prepare_document_and_folder(
-        self, doc_id: str, folder_id: str | None, force_refresh: bool = False
-    ) -> tuple[str, list, str | None]:
-        """Prepare document content and determine folder ID.
-
-        Args:
-            doc_id: The Google Doc ID.
-            folder_id: Optional folder ID (resolved from doc parents if not provided).
-            force_refresh: If True, re-download the markdown fresh even when the
-                Doc's modifiedTime is unchanged.
-
-        Returns:
-            Tuple of (doc_content, figure_data, folder_id).
-        """
-        # Download and read the document (with cleaning to remove embedded images)
-        doc_content = self.download_doc(
-            doc_id,
-            clean=True,
-            parse_frontmatter=False,
-            update_figure_paths=False,
-            force_refresh=force_refresh,
-        )
-
-        # Extract figure paths with parameters
-        figure_data = self.extract_figure_paths(doc_content)
-        _LOGGER.info(f"Found {len(figure_data)} figure references in document")
-
-        folder_id = self._resolve_folder_id(doc_id, folder_id)
-        return doc_content, figure_data, folder_id
-
     def _log_figure_processing_summary(self, results: dict[str, Any]) -> None:
         """Log summary of figure processing results.
 
@@ -1339,72 +1372,6 @@ class GoogleDriveProcessor:
             for failed_file in results["failed"]:
                 _LOGGER.warning(f"   - {failed_file}")
             _LOGGER.warning("   Check the error messages above for details on each failure.")
-
-    def _get_cached_file_or_download(
-        self,
-        fig_path: str,
-        file_info: dict[str, Any],
-        doc_id: str,
-        figure_type: str,
-        reference_order: int,
-        legend: str | None = None,
-        label: str | None = None,
-    ) -> Path:
-        """Get cached file or download if needed.
-
-        Args:
-            fig_path: The figure path from the document.
-            file_info: File metadata from Google Drive.
-            doc_id: The document ID for cache context.
-            figure_type: Type of figure ('svg', 'csv', etc.).
-            reference_order: Order of appearance in document.
-            legend: Figure caption (markdown image alt-text).
-            label: Figure id from \\label{...} in the alt-text.
-
-        Returns:
-            Path to the source file (cached or newly downloaded).
-        """
-        if figure_type == "csv":
-            # Remove 'csv/' prefix from path since we're already in csv subdirectory
-            filename = fig_path.replace("csv/", "") if fig_path.startswith("csv/") else fig_path
-            cached_path = self.cache_manager.get_cache_path(doc_id, "csv", filename)
-        elif figure_type == "svg":
-            # Remove 'fig/' prefix from path since we're already in fig subdirectory
-            filename = fig_path.replace("fig/", "") if fig_path.startswith("fig/") else fig_path
-            cached_path = self.cache_manager.get_cache_path(doc_id, "fig", filename)
-        else:
-            # Other types - use temp file
-            temp_dir = self.cache_manager.get_cache_dir(doc_id, "converted")
-            cached_path = temp_dir / f".temp_{Path(fig_path).stem}_{os.getpid()}"
-
-        # Check if cached file exists and is current
-        use_cached = False
-        if cached_path.exists() and file_info and "md5Checksum" in file_info:
-            stored_digest = self.figure_converter._load_digest(fig_path, doc_id, "file")
-            if stored_digest == file_info["md5Checksum"]:
-                _LOGGER.info(f"  Using cached {figure_type.upper()}: {cached_path}")
-                use_cached = True
-
-        if not use_cached:
-            # Need to download
-            _LOGGER.info(f"  Downloading {figure_type.upper()}: {fig_path}")
-            self.download_file(file_info["id"], str(cached_path))
-
-        # Record the cached file in metadata (whether newly downloaded or already cached)
-        if cached_path.exists():
-            self.cache_manager.record_cached_file(
-                doc_id=doc_id,
-                filename=cached_path.name,
-                source_path=fig_path,
-                size=cached_path.stat().st_size,
-                drive_file_id=file_info["id"],
-                digest=file_info.get("md5Checksum"),
-                reference_order=reference_order,
-                legend=legend,
-                label=label,
-            )
-
-        return cached_path
 
     def _convert_file(
         self,
@@ -1509,161 +1476,309 @@ class GoogleDriveProcessor:
                 source_file.unlink()
             return None
 
-    def process_document_figures(
-        self,
-        doc_id: str,
-        folder_id: str | None = None,
-        skip_unchanged: bool = True,
-        force_refresh: bool = False,
-    ) -> dict[str, Any]:
-        """Process all figures referenced in the document.
+    FETCH_MANIFEST = "fetch.json"
 
-        This method processes:
-        - SVG files -> PDF conversion
-        - CSV files -> PDF table conversion
-        - Google Sheets -> PDF table conversion
-        - PDF files -> direct download
+    @staticmethod
+    def _sheet_id(fig_path: str) -> str:
+        return fig_path.split("/d/")[1].split("/")[0] if "docs.google.com" in fig_path else fig_path
 
-        Args:
-            doc_id: The Google Doc ID.
-            folder_id: Optional folder ID (uses doc's parent if not provided).
-            skip_unchanged: Whether to skip unchanged files based on MD5 checksum.
-            force_refresh: If True, re-download the source markdown fresh even
-                when the Doc's modifiedTime is unchanged (independent of
-                skip_unchanged, which governs figure re-conversion).
+    @staticmethod
+    def _raw_cache_relpath(fig_path: str, figure_type: str) -> str:
+        """Where a figure's raw Drive file is kept, relative to the doc's cache.
 
-        Returns:
-            Dict with 'document' (updated content) and 'results' (processing summary).
+        SVGs go in ``fig/`` and CSVs in ``csv/`` (the conversion inputs). A
+        PDF needs no conversion, so it goes straight to ``converted/<path>``,
+        where pandoc finds every converted figure.
         """
-        _LOGGER.info(f"Processing figures for document: {doc_id}")
+        if figure_type == "svg":
+            return "fig/" + (fig_path[4:] if fig_path.startswith("fig/") else fig_path)
+        if figure_type == "csv":
+            return "csv/" + (fig_path[4:] if fig_path.startswith("csv/") else fig_path)
+        return f"converted/{fig_path}"
 
-        # Prepare document and determine folder
-        doc_content, figure_data, folder_id = self._prepare_document_and_folder(
-            doc_id, folder_id, force_refresh=force_refresh
+    def _write_fetch_manifest(self, doc_id: str, manifest: dict[str, Any]) -> None:
+        """Write ``<doc>/fetch.json``; leave the file alone when nothing changed."""
+        path = self.cache_manager.cache_root / doc_id / self.FETCH_MANIFEST
+        text = json.dumps(manifest, indent=2, sort_keys=True)
+        if path.exists() and path.read_text(encoding="utf-8") == text:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = atomic_replace_target(path)
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _read_fetch_manifest(self, doc_id: str) -> dict[str, Any]:
+        path = self.cache_manager.cache_root / doc_id / self.FETCH_MANIFEST
+        if not path.exists():
+            raise OfflineError(f"Google Doc {doc_id} is not in the cache (it was never fetched)")
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def _export_sheet_csv(self, sheet_id: str, destination_path: Path) -> None:
+        """Export the first sheet of a Google Sheet as CSV to a local file."""
+        self._require_online(f"Google Sheet {sheet_id}")
+        request = self.drive_service.files().export_media(fileId=sheet_id, mimeType="text/csv")
+        destination_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = atomic_replace_target(destination_path)
+        try:
+            with io.FileIO(tmp_path, "wb") as fh:
+                downloader = MediaIoBaseDownload(fh, request)
+                done = False
+                while not done:
+                    _status, done = downloader.next_chunk()
+            os.replace(tmp_path, destination_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    def fetch_doc_text(self, doc_id: str, force_refresh: bool = False) -> str:
+        """Bring a Doc's markdown into the cache (skipped when unchanged); return it."""
+        return self.download_doc(
+            doc_id,
+            clean=True,
+            parse_frontmatter=False,
+            update_figure_paths=False,
+            force_refresh=force_refresh,
         )
 
-        # Prepare list of paths for batch fetching and optimize API calls
-        figure_paths = [path for path, _ in figure_data]
-        folder_file_cache = self._batch_fetch_folder_metadata(figure_paths, folder_id)
+    def fetch_document(
+        self, doc_id: str, folder_id: str | None = None, force_refresh: bool = False
+    ) -> dict[str, Any]:
+        """Download a Doc and every figure it names into the cache. Converts nothing.
 
-        # Process each figure
-        results = {"processed": [], "skipped": [], "failed": [], "mapping": {}}
+        The markdown goes to ``docs/``; each SVG to ``fig/`` and CSV to
+        ``csv/`` (skipped when the cached copy's md5 matches Drive's); a PDF
+        figure to ``converted/``; each Google Sheet, exported as CSV, to
+        ``sheets/<sheet id>.csv``. ``fetch.json`` records what each figure
+        resolved to, so :meth:`convert_document` can run with no Drive access.
 
-        # Enumerate to track order of appearance (1-indexed)
+        Returns:
+            ``{"document": <markdown>, "results": {"downloaded", "unchanged",
+            "missing", "failed"}}`` (lists of figure paths).
+        """
+        _LOGGER.info(f"Fetching document and figures: {doc_id}")
+        doc_content = self.fetch_doc_text(doc_id, force_refresh=force_refresh)
+        figure_data = self.extract_figure_paths(doc_content)
+        _LOGGER.info(f"Found {len(figure_data)} figure references in document")
+        folder_id = self._resolve_folder_id(doc_id, folder_id)
+
+        drive_paths = [
+            path
+            for path, _ in figure_data
+            if self.figure_converter.get_figure_type(path) in ("svg", "csv", "pdf")
+        ]
+        folder_file_cache = (
+            self._batch_fetch_folder_metadata(drive_paths, folder_id)
+            if folder_id and drive_paths
+            else {}
+        )
+
+        doc_dir = self.cache_manager.cache_root / doc_id
+        figures: dict[str, dict[str, Any]] = {}
+        results = {"downloaded": [], "unchanged": [], "missing": [], "failed": []}
         for reference_order, (fig_path, params) in enumerate(figure_data, start=1):
-            # Legend (caption) and label (\label{...} id) travel inside params
+            figure_type = self.figure_converter.get_figure_type(fig_path)
+            if figure_type == "unknown":
+                continue
+            try:
+                if figure_type == "sheet":
+                    rel = f"sheets/{self._sheet_id(fig_path)}.csv"
+                    self._export_sheet_csv(self._sheet_id(fig_path), doc_dir / rel)
+                    figures[fig_path] = {
+                        "type": "sheet",
+                        "status": "ok",
+                        "source": rel,
+                        "md5": self.cache_manager.compute_md5(doc_dir / rel),
+                    }
+                    results["downloaded"].append(fig_path)
+                    continue
+
+                file_info = self._find_file_in_cache(fig_path, folder_file_cache)
+                if not file_info:
+                    _LOGGER.error(f"  {fig_path}: not found in Google Drive")
+                    figures[fig_path] = {"type": figure_type, "status": "missing"}
+                    results["missing"].append(fig_path)
+                    continue
+
+                rel = self._raw_cache_relpath(fig_path, figure_type)
+                dest = doc_dir / rel
+                md5 = file_info.get("md5Checksum")
+                if (
+                    not force_refresh
+                    and md5
+                    and dest.exists()
+                    and self.cache_manager.compute_md5(dest) == md5
+                ):
+                    results["unchanged"].append(fig_path)
+                else:
+                    _LOGGER.info(f"  Downloading {figure_type.upper()}: {fig_path}")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    self.download_file(file_info["id"], str(dest))
+                    results["downloaded"].append(fig_path)
+
+                if figure_type in ("svg", "csv"):
+                    self.cache_manager.record_cached_file(
+                        doc_id=doc_id,
+                        filename=dest.name,
+                        source_path=fig_path,
+                        size=dest.stat().st_size,
+                        drive_file_id=file_info["id"],
+                        digest=md5,
+                        reference_order=reference_order,
+                        legend=params.get("legend"),
+                        label=params.get("label"),
+                    )
+                figures[fig_path] = {
+                    "type": figure_type,
+                    "status": "ok",
+                    "source": rel,
+                    "md5": md5,
+                    "drive_id": file_info["id"],
+                }
+            except OfflineError:
+                raise
+            except Exception as e:
+                _LOGGER.error(f"  Error fetching {fig_path}: {str(e)[:200]}")
+                figures[fig_path] = {"type": figure_type, "status": "failed"}
+                results["failed"].append(fig_path)
+
+        self._write_fetch_manifest(
+            doc_id, {"doc_id": doc_id, "folder_id": folder_id, "figures": figures}
+        )
+        try:
+            self.cache_manager.enrich_with_figure_references(doc_id, self.cached_doc_path(doc_id))
+        except Exception as e:
+            _LOGGER.warning(f"Failed to enrich metadata with figure references: {e}")
+
+        _LOGGER.info(
+            f"Fetched {doc_id}: {len(results['downloaded'])} downloaded, "
+            f"{len(results['unchanged'])} unchanged, {len(results['missing'])} missing, "
+            f"{len(results['failed'])} failed"
+        )
+        return {"document": doc_content, "results": results}
+
+    def _convert_cached_sheet(
+        self, doc_id: str, fig_path: str, entry: dict[str, Any], params: dict[str, Any]
+    ) -> tuple[str | None, bool]:
+        """Draw a fetched Sheet's CSV as a PDF table. Returns (relative path, skipped)."""
+        csv_path = self.cache_manager.cache_root / doc_id / entry["source"]
+        if not csv_path.exists():
+            raise OfflineError(f"Google Sheet {fig_path} is not in the cache")
+        output_path = self.figure_converter.get_output_path(fig_path, doc_id, "sheet")
+        relative = self.figure_converter._get_relative_output_path(fig_path, "sheet")
+        digest = f"{entry.get('md5')}:{self.figure_converter.compute_params_digest(params)}"
+        if (
+            output_path.exists()
+            and self.cache_manager.load_digest(doc_id, entry["source"]) == digest
+        ):
+            return relative, True
+        if not self.figure_converter.convert_sheet_csv(str(csv_path), output_path, params):
+            return None, False
+        self.cache_manager.save_digest(doc_id, entry["source"], digest)
+        return relative, False
+
+    def convert_document(self, doc_id: str) -> dict[str, Any]:
+        """Convert a fetched Doc's figures and rewrite its figure paths. No Drive calls.
+
+        Reads the markdown and raw figures :meth:`fetch_document` left in the
+        cache, converts what changed (SVG with inkscape, CSV and Sheets with
+        weasyprint; digests skip the rest), and points each figure at its PDF.
+
+        Returns:
+            ``{"document": <markdown>, "results": {"processed", "skipped",
+            "failed", "mapping"}}``.
+
+        Raises:
+            OfflineError: The Doc, or a figure it names, was never fetched.
+        """
+        _LOGGER.info(f"Converting figures for document: {doc_id}")
+        manifest = self._read_fetch_manifest(doc_id)
+        doc_content = self.cached_doc_text(doc_id)
+        figure_data = self.extract_figure_paths(doc_content)
+        fetched = manifest.get("figures", {})
+        doc_dir = self.cache_manager.cache_root / doc_id
+
+        results = {"processed": [], "skipped": [], "failed": [], "mapping": {}}
+        for reference_order, (fig_path, params) in enumerate(figure_data, start=1):
             legend = params.get("legend")
             label = params.get("label")
-
-            # Determine figure type and skip unknown
             figure_type = self.figure_converter.get_figure_type(fig_path)
             if figure_type == "unknown":
                 _LOGGER.info(f"  Skipping unknown file type: {fig_path}")
                 continue
-
-            # Handle Google Sheets separately
-            if figure_type == "sheet":
-                converted_path = self.figure_converter.convert_figure(
-                    fig_path, params, doc_id, None
+            entry = fetched.get(fig_path)
+            if entry is None:
+                raise OfflineError(f"Figure {fig_path} of Google Doc {doc_id} was never fetched")
+            if entry.get("status") != "ok":
+                reason = (
+                    "not found in Google Drive"
+                    if entry.get("status") == "missing"
+                    else "fetch failed"
                 )
-                if converted_path:
-                    _LOGGER.info(f"Converted: {fig_path} -> {converted_path}")
-                    results["processed"].append(fig_path)
-                    results["mapping"][fig_path] = converted_path
-                else:
-                    _LOGGER.error("  Failed to convert Google Sheet")
-                    results["failed"].append(fig_path)
-                continue
-
-            # Find file in Drive (skip if not found)
-            file_info = self._find_file_in_cache(fig_path, folder_file_cache) if folder_id else None
-            if not file_info:
-                _LOGGER.error("  Failed: File not found in Google Drive")
+                _LOGGER.error(f"  Failed: {fig_path} ({reason})")
                 results["failed"].append(fig_path)
                 continue
 
-            # Handle PDF files - direct download
-            if figure_type == "pdf":
-                try:
-                    output_path = Path(fig_path)
-                    output_path.parent.mkdir(parents=True, exist_ok=True)
-                    self.download_file(file_info["id"], str(output_path))
-                    _LOGGER.info(f"  Downloaded: {fig_path}")
-                    results["processed"].append(fig_path)
-                except Exception as e:
-                    _LOGGER.error(f"  Error downloading PDF: {e}")
-                    results["failed"].append(fig_path)
-                continue
-
-            # Handle SVG and CSV files - download and convert
             try:
+                if figure_type == "pdf":
+                    if not (doc_dir / entry["source"]).exists():
+                        raise OfflineError(f"Figure {fig_path} is not in the cache")
+                    results["processed"].append(fig_path)
+                    continue
+
+                if figure_type == "sheet":
+                    converted_path, skipped = self._convert_cached_sheet(
+                        doc_id, fig_path, entry, params
+                    )
+                    if converted_path:
+                        results["skipped" if skipped else "processed"].append(fig_path)
+                        results["mapping"][fig_path] = converted_path
+                    else:
+                        _LOGGER.error("  Failed to convert Google Sheet")
+                        results["failed"].append(fig_path)
+                    continue
+
+                file_info = {"id": entry.get("drive_id")}
+                if entry.get("md5"):
+                    file_info["md5Checksum"] = entry["md5"]
+                source_file = doc_dir / entry["source"]
+                if not source_file.exists():
+                    raise OfflineError(f"Figure {fig_path} is not in the cache")
                 output_path = self.figure_converter.get_output_path(fig_path, doc_id, figure_type)
 
-                # Check if conversion needed (skip if cached)
                 if not self.figure_converter.needs_conversion(
                     fig_path, doc_id, output_path, file_info, params
                 ):
-                    # Use relative path (preserving directory structure from fig_path)
                     relative_path = fig_path.replace(".svg", ".pdf").replace(".csv", ".pdf")
                     _LOGGER.info(f"Cached: {fig_path} -> {relative_path}")
                     results["skipped"].append(fig_path)
                     results["mapping"][fig_path] = relative_path
-
-                    # Ensure cached figures are recorded in metadata
-                    # Record source file if it exists
-                    source_file_path = self.cache_manager.cache_root / doc_id / fig_path
-                    _LOGGER.info(
-                        f"  Checking source file: {source_file_path} exists={source_file_path.exists()}"
+                    self.cache_manager.record_cached_file(
+                        doc_id=doc_id,
+                        filename=source_file.name,
+                        source_path=fig_path,
+                        size=source_file.stat().st_size,
+                        drive_file_id=entry.get("drive_id"),
+                        digest=entry.get("md5"),
+                        reference_order=reference_order,
+                        legend=legend,
+                        label=label,
                     )
-                    if source_file_path.exists():
-                        self.cache_manager.record_cached_file(
-                            doc_id=doc_id,
-                            filename=source_file_path.name,
-                            source_path=fig_path,
-                            size=source_file_path.stat().st_size,
-                            drive_file_id=file_info.get("id") if file_info else None,
-                            digest=file_info.get("md5Checksum") if file_info else None,
-                            reference_order=reference_order,
-                            legend=legend,
-                            label=label,
-                        )
-
-                    # Record conversion if it exists
                     if output_path.exists():
-                        relative_output_path = f"converted/{fig_path}"
-                        if figure_type == "svg":
-                            relative_output_path = relative_output_path.replace(".svg", ".pdf")
-                        elif figure_type == "csv":
-                            relative_output_path = relative_output_path.replace(".csv", ".pdf")
-
+                        relative_output_path = f"converted/{relative_path}"
                         self.cache_manager.record_conversion(
                             doc_id=doc_id,
-                            filename=source_file_path.name
-                            if source_file_path.exists()
-                            else output_path.name,
+                            filename=source_file.name,
                             output_path=relative_output_path,
                             output_size=output_path.stat().st_size,
                             status="success",
                         )
-
                     continue
 
-                # Get source file (cached or download)
-                source_file = self._get_cached_file_or_download(
-                    fig_path,
-                    file_info,
-                    doc_id,
-                    figure_type,
-                    reference_order,
-                    legend=legend,
-                    label=label,
-                )
-
-                # Convert file
                 converted_path = self._convert_file(
                     fig_path, source_file, file_info, params, doc_id, figure_type, output_path
                 )
-
                 if converted_path:
                     _LOGGER.info(f"Converted: {fig_path} -> {converted_path}")
                     results["processed"].append(fig_path)
@@ -1671,59 +1786,57 @@ class GoogleDriveProcessor:
                 else:
                     _LOGGER.error(f"  Failed to convert {figure_type} file")
                     results["failed"].append(fig_path)
-
+            except OfflineError:
+                raise
             except Exception as e:
                 _LOGGER.error(f"  Error processing {fig_path}: {str(e)[:200]}")
                 results["failed"].append(fig_path)
 
-        # Update document with new paths and check for remaining SVGs
-        _LOGGER.info(f"DEBUG: Mapping has {len(results['mapping'])} entries:")
-        for old_p, new_p in results["mapping"].items():
-            _LOGGER.info(f"  {old_p} -> {new_p}")
         updated_content = update_figure_paths(doc_content, results["mapping"])
 
         # Match markdown image syntax: ![alt](path.svg) or ![alt](path.svg){params}
-        # This captures only actual image paths, not parameter blocks
         remaining_svgs = re.findall(r"!\[[^\]]*\]\(([^)]+\.svg)\)", updated_content)
         if remaining_svgs:
-            # Check which are from known failures vs unknown
             failed_set = set(results["failed"])
             unreplaced_from_failures = [svg for svg in remaining_svgs if svg in failed_set]
             unreplaced_unknown = [svg for svg in remaining_svgs if svg not in failed_set]
-
             if unreplaced_from_failures:
                 _LOGGER.warning(
                     f"WARNING: {len(unreplaced_from_failures)} SVG path(s) not replaced due to conversion failures:"
                 )
                 for svg in unreplaced_from_failures[:5]:
                     _LOGGER.warning(f"  Failed: {svg}")
-                if len(unreplaced_from_failures) > 5:
-                    _LOGGER.warning(f"  ... and {len(unreplaced_from_failures) - 5} more")
-
             if unreplaced_unknown:
                 _LOGGER.warning(
                     f"WARNING: {len(unreplaced_unknown)} SVG path(s) not replaced for unknown reasons:"
                 )
                 for svg in unreplaced_unknown[:5]:
                     _LOGGER.warning(f"  Unknown: {svg}")
-                if len(unreplaced_unknown) > 5:
-                    _LOGGER.warning(f"  ... and {len(unreplaced_unknown) - 5} more")
 
-        # Log processing summary
         self._log_figure_processing_summary(results)
+        return {"document": updated_content, "results": results}
 
-        # Enrich metadata with figure reference order
-        try:
-            doc_path = self._get_doc_path(doc_id)
-            if doc_path.exists():
-                self.cache_manager.enrich_with_figure_references(doc_id, doc_path)
-        except Exception as e:
-            _LOGGER.warning(f"Failed to enrich metadata with figure references: {e}")
+    def process_document_figures(
+        self,
+        doc_id: str,
+        folder_id: str | None = None,
+        skip_unchanged: bool = True,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Fetch a Doc and its figures, then convert them: :meth:`fetch_document`
+        followed by :meth:`convert_document`.
 
-        return {
-            "document": updated_content,
-            "results": results,
-        }
+        Args:
+            doc_id: The Google Doc ID.
+            folder_id: Optional folder ID (uses doc's parent if not provided).
+            skip_unchanged: Unused; unchanged figures are always skipped.
+            force_refresh: Re-download the markdown and every figure.
+
+        Returns:
+            Dict with 'document' (updated content) and 'results' (processing summary).
+        """
+        self.fetch_document(doc_id, folder_id, force_refresh=force_refresh)
+        return self.convert_document(doc_id)
 
     def process_document_csvs(
         self, doc_id: str, folder_id: str | None = None, skip_unchanged: bool = True
@@ -1912,6 +2025,7 @@ class GoogleDriveProcessor:
         Returns:
             List of file metadata dicts.
         """
+        self._require_online(f"Drive folder {folder_id}")
         files = []
         page_token = None
 
@@ -1979,6 +2093,7 @@ class GoogleDriveProcessor:
         Returns:
             Subfolder ID if found, None otherwise.
         """
+        self._require_online(f"Drive folder {parent_folder_id}")
         try:
             response = (
                 self.drive_service.files()
