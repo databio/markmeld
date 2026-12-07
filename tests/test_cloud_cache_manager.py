@@ -346,3 +346,115 @@ class TestCloudCacheManagerMetadata:
         }
         ccm.save_metadata("test_doc", metadata)
         assert ccm.get_folder_id("test_doc") == "folder123"
+
+
+# A Drive markdown file (not a Google Doc) is read as-is: these would all be
+# damaged by the Google-export cleaning (blank lines in a fence, a `# comment`
+# that looks like a heading, an intended escape, a pipe table).
+HAND_WRITTEN_MD = (
+    "# Title\n\n"
+    "Text with an escaped \\*star\\* [@key].\n\n"
+    '```json {.small}\n{\n  "a": 1,\n\n\n  "b": 2\n}\n# comment\n```\n\n'
+    "| col | val |\n|-----|-----|\n| x   | 1   |\n\n"
+    "![Figure one](fig1.svg){.wide}\n"
+)
+
+
+def _md_metadata(modified="2026-01-01T00:00:00Z"):
+    return {
+        "name": "draft.md",
+        "mimeType": "text/markdown",
+        "modifiedTime": modified,
+        "parents": ["FOLDER"],
+    }
+
+
+@pytest.fixture
+def clean_spy(monkeypatch):
+    import markmeld.google_drive.processor as processor_module
+
+    spy = MagicMock(side_effect=processor_module.clean_markdown)
+    monkeypatch.setattr(processor_module, "clean_markdown", spy)
+    return spy
+
+
+class TestDriveMarkdownFile:
+    def _processor(self, google_drive_processor, tmp_path, metadata):
+        processor = google_drive_processor(
+            save_to_disk=True, cache_root=str(tmp_path / ".cache")
+        ).processor
+        processor.get_metadata = MagicMock(return_value=metadata)
+        processor._document_has_suggestions = MagicMock(return_value=False)
+        processor._download_first_tab = MagicMock(return_value="# Doc\n")
+        processor._download_text = MagicMock(return_value=HAND_WRITTEN_MD)
+        return processor
+
+    def test_markdown_file_is_returned_unchanged(self, google_drive_processor, tmp_path, clean_spy):
+        processor = self._processor(google_drive_processor, tmp_path, _md_metadata())
+
+        assert processor._download_raw_markdown("MD1") == HAND_WRITTEN_MD
+        processor._document_has_suggestions.assert_not_called()
+        processor._download_first_tab.assert_not_called()
+        clean_spy.assert_not_called()
+        cached = processor.cached_doc_path("MD1")
+        assert cached.name == "draft.md"
+        assert cached.read_text(encoding="utf-8") == HAND_WRITTEN_MD
+        document = processor.cache_manager.load_metadata("MD1")["document"]
+        assert document["mime_type"] == "text/markdown"
+
+    def test_markdown_file_cache_follows_modified_time(self, google_drive_processor, tmp_path):
+        processor = self._processor(google_drive_processor, tmp_path, _md_metadata())
+        processor._download_raw_markdown("MD1")
+        processor._download_raw_markdown("MD1")
+        assert processor._download_text.call_count == 1
+
+        processor.get_metadata.return_value = _md_metadata("2026-02-01T00:00:00Z")
+        processor._download_text.return_value = "changed\n"
+        assert processor._download_raw_markdown("MD1") == "changed\n"
+        assert processor._download_text.call_count == 2
+
+    def test_download_text_drops_bom_and_crlf(self, google_drive_processor, monkeypatch):
+        import markmeld.google_drive.processor as processor_module
+
+        class FakeDownload:
+            def __init__(self, fh, request):
+                fh.write("﻿line one\r\nline two\r\n".encode("utf-8"))
+
+            def next_chunk(self):
+                return None, True
+
+        monkeypatch.setattr(processor_module, "MediaIoBaseDownload", FakeDownload)
+        processor = google_drive_processor().processor
+        assert processor._download_text("MD1") == "line one\nline two\n"
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        pytest.param(
+            {
+                "name": "Paper",
+                "mimeType": "application/vnd.google-apps.document",
+                "modifiedTime": "2026-01-01T00:00:00Z",
+            },
+            id="google-doc",
+        ),
+        pytest.param({"name": "Paper", "modifiedTime": "2026-01-01T00:00:00Z"}, id="no-mimetype"),
+        pytest.param(MagicMock(), id="mock-metadata"),
+    ],
+)
+def test_google_doc_path_unchanged(google_drive_processor, clean_spy, metadata):
+    """A native Doc still goes through the Docs API and the cleaning, with one
+    metadata call (it was two before memoising, with the disk cache off)."""
+    processor = google_drive_processor(save_to_disk=False).processor
+    processor.get_metadata = MagicMock(return_value=metadata)
+    processor._document_has_suggestions = MagicMock(return_value=False)
+    processor._download_first_tab = MagicMock(return_value="# Doc\n\nText\n")
+    processor._download_text = MagicMock()
+
+    processor._download_raw_markdown("DOC1")
+    processor._document_has_suggestions.assert_called_once_with("DOC1")
+    processor._download_first_tab.assert_called_once_with("DOC1")
+    clean_spy.assert_called_once()
+    processor._download_text.assert_not_called()
+    assert processor.get_metadata.call_count == 1

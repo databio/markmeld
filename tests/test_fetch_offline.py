@@ -275,3 +275,54 @@ def test_fetch_walks_prebuild_and_citation_siblings(tmp_path, drive):
     assert "DOC2" in text and "DOC3" in text
     gdp = RealGDP(cache_root=tmp_path / "cache", offline=True)
     assert gdp.cached_doc_text("DOC3").strip() == DOC_MD.strip()
+
+
+MD_FILE = (
+    "Hand-written [@a].\n\n"
+    "```python\nx = 1\n\n\n# a comment, not a heading\n```\n\n"
+    "![The plot](fig/plot.pdf)\n"
+)
+
+
+class FakeMarkdownDrive(FakeDrive):
+    """The same Drive, but the document is a markdown file, not a Google Doc."""
+
+    def install(self, gdp):
+        super().install(gdp)
+        gdp._download_text = lambda file_id: self.call("media", file_id) or MD_FILE
+
+        def no_docs_api(doc_id):
+            raise AssertionError("the Docs API was called for a markdown file")
+
+        gdp._document_has_suggestions = no_docs_api
+        gdp._download_first_tab = no_docs_api
+
+    def get_metadata(self, file_id):
+        return {**super().get_metadata(file_id), "mimeType": "text/markdown"}
+
+
+def test_drive_markdown_file_fetches_then_builds_offline(tmp_path, monkeypatch):
+    fake = FakeMarkdownDrive()
+
+    def factory(cache_root=".cache", offline=False, **kwargs):
+        gdp = RealGDP(cache_root=cache_root, offline=True)
+        if not offline:
+            fake.install(gdp)
+        return gdp
+
+    monkeypatch.setattr(markmeld.google_drive, "GoogleDriveProcessor", factory)
+    monkeypatch.setattr("requests.get", lambda url, **kw: fake.call("url", url) or FakeResponse())
+    monkeypatch.delenv("MM_GOOGLE_DRIVE_CREDENTIALS", raising=False)
+
+    cfg = _cfg(tmp_path, "cache")
+    MarkdownMelder(cfg).fetch_target("t")
+    MarkdownMelder(cfg).fetch_target("t")
+    assert [c for c in fake.calls if c[0] == "media"] == [("media", DOC_ID)]
+
+    monkeypatch.setattr(markmeld.google_drive, "GoogleDriveProcessor", RealGDP)
+    before = len(fake.calls)
+    res = MarkdownMelder(cfg, offline=True).build_target("t", vardump=True, report=False)
+    assert len(fake.calls) == before
+    content = res.melded_output["content"]
+    assert "```python\nx = 1\n\n\n# a comment, not a heading\n```" in content
+    assert "![The plot](fig/plot.pdf)" in content

@@ -13,10 +13,11 @@ import json
 import logging
 import os
 import re
+import threading
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import frontmatter
 from google.oauth2 import service_account
@@ -36,6 +37,9 @@ from .markdown_clean import clean_markdown
 logging.getLogger("googleapiclient.http").setLevel(logging.ERROR)
 
 _LOGGER = logging.getLogger(__name__)
+
+# A plain markdown file stored in Drive (not a Google Doc). Read as-is.
+MARKDOWN_MIME = "text/markdown"
 
 
 def handle_drive_errors(func: Any) -> Any:
@@ -212,6 +216,9 @@ class GoogleDriveProcessor:
 
         # SVG processing configuration
         self.inkscape_command = "inkscape"
+
+        # Per-thread get_metadata memo, live only during _download_raw_markdown.
+        self._metadata_memo = threading.local()
 
         # Log credentials information
         self._log_credentials_info()
@@ -445,10 +452,20 @@ class GoogleDriveProcessor:
         suggestionsViewMode='SUGGESTIONS_INLINE' to produce markdown with
         [text]{.changed} markers instead of the standard Drive export.
 
+        A plain markdown file in Drive (mimeType ``text/markdown``) is read
+        as-is with ``get_media``, like a local ``md_files`` entry: no
+        suggestions check, no Docs API, and ``apply_cleaning`` does not apply
+        (the cleaning repairs Google's export and would damage hand-written
+        markdown). The cache and its modifiedTime check work the same.
+
+        Drive metadata is fetched once per doc for the whole call (see
+        ``_doc_metadata``).
+
         Args:
-            doc_id: The Google Doc ID.
+            doc_id: The Google Doc (or Drive markdown file) ID.
             skip_disk_save: Whether to skip saving to disk.
-            apply_cleaning: Whether to apply cleaning before caching.
+            apply_cleaning: Whether to apply cleaning before caching (Google
+                Docs only).
             force_refresh: If True, bypass the disk cache and re-download fresh
                 content even when the Doc's modifiedTime is unchanged. The
                 stored modifiedTime stamp is still updated afterward.
@@ -456,6 +473,102 @@ class GoogleDriveProcessor:
         Returns:
             Markdown content as string.
         """
+        memo = self._metadata_memo
+        outermost = getattr(memo, "entries", None) is None
+        if outermost:
+            memo.entries = {}
+        try:
+            try:
+                doc_metadata = self._doc_metadata(doc_id)
+            except Exception:
+                doc_metadata = None  # the Google Doc path reports it, as before
+            if self._source_kind(doc_id, doc_metadata) == "markdown":
+                return self._download_markdown_file(
+                    doc_id, doc_metadata, skip_disk_save, force_refresh
+                )
+            return self._download_google_doc(doc_id, skip_disk_save, apply_cleaning, force_refresh)
+        finally:
+            if outermost:
+                memo.entries = None
+
+    def _doc_metadata(self, doc_id: str) -> dict[str, Any]:
+        """``get_metadata``, memoised per doc while ``_download_raw_markdown`` runs.
+
+        The cache lookup, the change check and the save each need the same
+        Drive metadata; inside one download they share a single ``files.get``
+        (a failure is remembered and re-raised too). Outside a download this is
+        a plain ``get_metadata`` call.
+        """
+        entries = getattr(self._metadata_memo, "entries", None)
+        if entries is None:
+            return self.get_metadata(doc_id)
+        if doc_id not in entries:
+            try:
+                entries[doc_id] = self.get_metadata(doc_id)
+            except Exception as e:
+                entries[doc_id] = e
+        found = entries[doc_id]
+        if isinstance(found, Exception):
+            raise found
+        return found
+
+    @staticmethod
+    def _source_kind(doc_id: str, doc_metadata: Any) -> Literal["gdoc", "markdown"]:
+        """``"markdown"`` for a plain markdown file in Drive, else ``"gdoc"``.
+
+        Only an exact ``text/markdown`` mimeType counts; anything else,
+        including missing or unreadable metadata, is a Google Doc.
+        """
+        try:
+            mime = doc_metadata.get("mimeType")
+        except Exception:
+            return "gdoc"
+        if isinstance(mime, str) and mime == MARKDOWN_MIME:
+            return "markdown"
+        return "gdoc"
+
+    def _download_markdown_file(
+        self,
+        doc_id: str,
+        doc_metadata: dict[str, Any],
+        skip_disk_save: bool,
+        force_refresh: bool,
+    ) -> str:
+        """Read a Drive markdown file as-is, through the disk cache."""
+        if not force_refresh:
+            cached = self._load_from_disk(doc_id, changed=False)
+            if cached is not None:
+                self._set_current_doc_file(doc_id, changed=False)
+                return cached
+        _LOGGER.info(f"⬇ Downloading markdown file from Google Drive: {doc_id}")
+        content = self._download_text(doc_id)
+        if not skip_disk_save and self.save_to_disk:
+            self._save_to_disk(
+                doc_id, content, is_cleaned=False, changed=False, doc_metadata=doc_metadata
+            )
+        return content
+
+    @handle_drive_errors
+    def _download_text(self, file_id: str) -> str:
+        """A Drive file's bytes as text: UTF-8 (BOM dropped), LF line endings."""
+        self._require_online(f"Drive file {file_id}")
+        request = self.drive_service.files().get_media(fileId=file_id)
+        buffer = io.BytesIO()
+        downloader = MediaIoBaseDownload(buffer, request)
+        done = False
+        while not done:
+            _, done = downloader.next_chunk()
+        text = buffer.getvalue().decode("utf-8-sig")
+        return text.replace("\r\n", "\n")
+
+    def _download_google_doc(
+        self,
+        doc_id: str,
+        skip_disk_save: bool,
+        apply_cleaning: bool,
+        force_refresh: bool,
+    ) -> str:
+        """The native Google Doc path of ``_download_raw_markdown``."""
         # Check if document has suggestions — use Docs API path if so
         has_suggestions = self._document_has_suggestions(doc_id)
 
@@ -481,7 +594,7 @@ class GoogleDriveProcessor:
 
         # Capture modifiedTime BEFORE downloading content so the cached stamp
         # can never be newer than the bytes we save (see _save_to_disk).
-        doc_metadata = self.get_metadata(doc_id)
+        doc_metadata = self._doc_metadata(doc_id)
 
         if has_suggestions:
             _LOGGER.info("Document has suggestions — using Docs API with change markers")
@@ -922,7 +1035,7 @@ class GoogleDriveProcessor:
             return True
 
         try:
-            live_mtime = self.get_metadata(doc_id).get("modifiedTime")
+            live_mtime = self._doc_metadata(doc_id).get("modifiedTime")
         except Exception as e:
             # Fail open: re-download rather than risk serving a stale copy.
             _LOGGER.warning(
@@ -956,7 +1069,7 @@ class GoogleDriveProcessor:
         _LOGGER.debug(f"_get_doc_filename called with doc_id type={type(doc_id)}, value={doc_id}")
 
         try:
-            metadata = self.get_metadata(doc_id)
+            metadata = self._doc_metadata(doc_id)
             doc_name = metadata.get("name", doc_id)
             _LOGGER.debug(f"Got doc_name type={type(doc_name)}, value={doc_name}")
 
@@ -1103,7 +1216,7 @@ class GoogleDriveProcessor:
                 # Use the pre-download metadata so the stamped modifiedTime
                 # matches the content just saved. Fall back to a live fetch.
                 if doc_metadata is None:
-                    doc_metadata = self.get_metadata(doc_id)
+                    doc_metadata = self._doc_metadata(doc_id)
 
                 # Load existing metadata or create new v3.0 structure
                 metadata = self.cache_manager.load_metadata(doc_id)
@@ -1133,6 +1246,9 @@ class GoogleDriveProcessor:
                         "digest": self.cache_manager.compute_md5(doc_path),
                     }
                 )
+                mime_type = doc_metadata.get("mimeType")
+                if isinstance(mime_type, str):
+                    metadata["document"]["mime_type"] = mime_type
 
                 # Update stats and save
                 self.cache_manager._update_cache_stats(metadata)
