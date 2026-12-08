@@ -6,7 +6,7 @@ with no external dependencies beyond standard library and typing.
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
 _LOGGER = logging.getLogger(__name__)
@@ -42,6 +42,7 @@ class ValidationIssue:
         context: Surrounding text.
         figure: Optional figure number if applicable.
         panel: Optional panel letter if applicable.
+        data: The issue type's other keys (expected_after, dominant_prefix, text, ...).
     """
 
     type: str
@@ -51,6 +52,13 @@ class ValidationIssue:
     context: str
     figure: str | None = None
     panel: str | None = None
+    data: dict[str, Any] = field(default_factory=dict)
+
+
+_ERROR_TYPES = frozenset(
+    {"out_of_order", "label_out_of_order", "missing_figure", "missing_supplemental_label"}
+)
+_ISSUE_FIELDS = ("type", "severity", "message", "line", "context", "figure", "panel")
 
 
 class DocumentChecker:
@@ -869,6 +877,41 @@ class DocumentChecker:
                         )
 
         return warnings
+
+    def check(
+        self, markdown_content: str
+    ) -> tuple[list[FigureReference], list[ValidationIssue]]:
+        """Every figure reference, and every issue found, as structured records.
+
+        Runs validate_figure_order, validate_panel_order, detect_figure_warnings
+        and check_prefix_consistency. Severity is ``error`` for out_of_order,
+        label_out_of_order, missing_figure and missing_supplemental_label,
+        ``warning`` for the rest.
+        """
+        references = self.extract_figure_references(markdown_content)
+        if not references:
+            return references, []
+        raw = [
+            *self.validate_figure_order(references, markdown_content),
+            *self.validate_panel_order(references),
+            *self.detect_figure_warnings(references),
+            *self.check_prefix_consistency(references),
+        ]
+        issues = []
+        for d in raw:
+            issues.append(
+                ValidationIssue(
+                    type=d["type"],
+                    severity="error" if d["type"] in _ERROR_TYPES else "warning",
+                    message=d.get("message", ""),
+                    line=d.get("line", 0) or 0,
+                    context=d.get("context", ""),
+                    figure=d.get("figure"),
+                    panel=d.get("panel"),
+                    data={k: v for k, v in d.items() if k not in _ISSUE_FIELDS},
+                )
+            )
+        return references, issues
 
     def generate_figure_analysis_report(self, markdown_content: str) -> str:
         """Generate a comprehensive figure reference analysis report.

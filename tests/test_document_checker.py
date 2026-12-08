@@ -875,3 +875,39 @@ def test_mixed_numeric_and_label_references(dc):
     violations = dc.validate_figure_order(refs, content)
 
     assert [v["type"] for v in violations] == ["mixed_reference_style"]
+
+
+# ---------------------------------------------------------------------------
+# check(): structured issues
+# ---------------------------------------------------------------------------
+
+
+def test_check_returns_structured_issues(dc):
+    md = (
+        "Intro (Figure 1).\n"
+        "\n"
+        "Later (Figure 3).\n"
+        "\n"
+        "More (Figure 4).\n"
+        "\n"
+        "Again (Figure 5).\n"
+        "\n"
+        "Also (Figure 6).\n"
+        "\n"
+        "And (Figure 7).\n"
+        "\n"
+        "And (Fig. 8).\n"
+    )
+    refs, issues = dc.check(md)
+    assert [r.figure_num for r in refs] == ["1", "3", "4", "5", "6", "7", "8"]
+    by_type = {i.type: i for i in issues}
+    gap = by_type["missing_figure"]
+    assert (gap.figure, gap.severity, gap.line) == ("2", "error", 3)
+    prefix = by_type["prefix_inconsistency"]
+    assert (prefix.severity, prefix.line) == ("warning", 13)
+    assert prefix.data["dominant_prefix"] == "Figure"
+    assert prefix.data["text"]
+
+
+def test_check_without_references_is_empty(dc):
+    assert dc.check("No figures here.") == ([], [])
