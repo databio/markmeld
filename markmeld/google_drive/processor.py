@@ -1302,6 +1302,37 @@ class GoogleDriveProcessor:
         """The cached markdown of a Doc (cleaned, figure paths untouched)."""
         return self.cached_doc_path(doc_id).read_text(encoding="utf-8")
 
+    def table_cite_keys(self, doc_id: str) -> dict[str, list[str]]:
+        """``{figure path: keys}`` for the fetched CSV and Sheet tables that cite papers."""
+        from ..table_citations import table_keys
+
+        manifest_path = self.cache_manager.cache_root / doc_id / self.FETCH_MANIFEST
+        if not manifest_path.exists():
+            return {}
+        out: dict[str, list[str]] = {}
+        for fig_path, entry in self._read_fetch_manifest(doc_id).get("figures", {}).items():
+            if entry.get("status") != "ok" or not entry.get("source"):
+                continue
+            if self.figure_converter.get_figure_type(fig_path) not in ("csv", "sheet"):
+                continue
+            path = self.cache_manager.cache_root / doc_id / entry["source"]
+            if path.exists():
+                keys = table_keys(path.read_text(encoding="utf-8"))
+                if keys:
+                    out[fig_path] = keys
+        return out
+
+    def with_table_cites(self, doc_id: str, markdown: str) -> str:
+        """A Doc's markdown with each citing table's keys added to its caption, hidden.
+
+        Every reader of the Doc's text (the build, the citation group sources,
+        the table numbers) goes through this, so a key cited only in a table is
+        still numbered and in the bibliography. See markmeld.table_citations.
+        """
+        from ..table_citations import inject_table_cites
+
+        return inject_table_cites(markdown, self.table_cite_keys(doc_id))
+
     # ====================
     # SVG Processing
     # ====================
@@ -1787,6 +1818,7 @@ class GoogleDriveProcessor:
         if (
             output_path.exists()
             and self.cache_manager.load_digest(doc_id, entry["source"]) == digest
+            and not self.figure_converter.table_cites(csv_path)
         ):
             return relative, True
         if not self.figure_converter.convert_sheet_csv(str(csv_path), output_path, params):
@@ -1810,7 +1842,7 @@ class GoogleDriveProcessor:
         """
         _LOGGER.info(f"Converting figures for document: {doc_id}")
         manifest = self._read_fetch_manifest(doc_id)
-        doc_content = self.cached_doc_text(doc_id)
+        doc_content = self.with_table_cites(doc_id, self.cached_doc_text(doc_id))
         figure_data = self.extract_figure_paths(doc_content)
         fetched = manifest.get("figures", {})
         doc_dir = self.cache_manager.cache_root / doc_id
@@ -1863,7 +1895,8 @@ class GoogleDriveProcessor:
                     raise OfflineError(f"Figure {fig_path} is not in the cache")
                 output_path = self.figure_converter.get_output_path(fig_path, doc_id, figure_type)
 
-                if not self.figure_converter.needs_conversion(
+                cites = figure_type == "csv" and self.figure_converter.table_cites(source_file)
+                if not cites and not self.figure_converter.needs_conversion(
                     fig_path, doc_id, output_path, file_info, params
                 ):
                     relative_path = fig_path.replace(".svg", ".pdf").replace(".csv", ".pdf")

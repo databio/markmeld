@@ -217,13 +217,22 @@ DEFAULT_TABLE_PARAMS = {
 }
 
 
-def convert_csv(csv_path: str, output_path: Path, params: dict[str, Any]) -> bool:
+def convert_csv(
+    csv_path: str,
+    output_path: Path,
+    params: dict[str, Any],
+    cite_numbers: Any = None,
+    used_cite_numbers: dict[str, int] | None = None,
+) -> bool:
     """Convert CSV to PDF using weasyprint.
 
     Args:
         csv_path: Path to CSV file.
         output_path: Path for output PDF.
         params: Table formatting parameters.
+        cite_numbers: Optional callable returning ``{key: number}``; cells that
+            cite ``@key`` print the number (see :mod:`markmeld.table_citations`).
+        used_cite_numbers: Optional dict that receives the numbers printed.
 
     Returns:
         True if successful, False otherwise.
@@ -234,7 +243,11 @@ def convert_csv(csv_path: str, output_path: Path, params: dict[str, Any]) -> boo
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        df = pd.read_csv(csv_path)
+        from .table_citations import apply_table_citations
+
+        df = apply_table_citations(
+            pd.read_csv(csv_path), cite_numbers, Path(csv_path).name, used_cite_numbers
+        )
         table_params = prepare_table_parameters(params, df)
         # Render to a sibling temp file, then atomically swap it in
         tmp_path = atomic_replace_target(output_path)

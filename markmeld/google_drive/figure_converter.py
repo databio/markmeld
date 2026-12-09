@@ -72,6 +72,11 @@ class FigureConverter:
         """
         self.cache_manager = cache_manager
         self.inkscape_command = "inkscape"
+        # Callable returning {cite key: number}, set by the melder; tables whose
+        # cells cite @key print these numbers (see markmeld.table_citations).
+        self.cite_numbers = None
+        # {cite key: number} for every key a table printed, checked after pandoc
+        self.used_cite_numbers: dict[str, int] = {}
 
         # Default table parameters
         self.default_table_params = {
@@ -114,8 +119,12 @@ class FigureConverter:
         # Determine output path
         output_path = self.get_output_path(digest_path, doc_id, figure_type)
 
-        # Check if conversion is needed
-        if not self.needs_conversion(digest_path, doc_id, output_path, file_info, params):
+        # Check if conversion is needed. A table that cites papers is always
+        # redrawn: its numbers change when the text does, not when the table does.
+        cites = figure_type == "csv" and self.table_cites(source_path)
+        if not cites and not self.needs_conversion(
+            digest_path, doc_id, output_path, file_info, params
+        ):
             relative_path = self._get_relative_output_path(digest_path, figure_type)
             _LOGGER.info(f"  Using cached: {relative_path}")
             # Return relative path matching the original structure
@@ -262,7 +271,19 @@ class FigureConverter:
 
     def convert_csv(self, csv_path: str, output_path: Path, params: dict[str, Any]) -> bool:
         """Convert CSV to PDF using weasyprint. Delegates to shared helper."""
-        return _shared_convert_csv(csv_path, output_path, params)
+        return _shared_convert_csv(
+            csv_path, output_path, params, self.cite_numbers, self.used_cite_numbers
+        )
+
+    @staticmethod
+    def table_cites(csv_path: str | Path) -> bool:
+        """True if a table's CSV cites papers (``@key`` in a cell)."""
+        from ..table_citations import has_table_citations
+
+        try:
+            return has_table_citations(Path(csv_path).read_text(encoding="utf-8"))
+        except OSError:
+            return False
 
     def convert_sheet_csv(self, csv_path: str, output_path: Path, params: dict[str, Any]) -> bool:
         """Draw a Google Sheet, already exported to CSV by the fetch step, as a PDF table.
@@ -279,7 +300,12 @@ class FigureConverter:
             import pandas as pd
 
             output_path.parent.mkdir(parents=True, exist_ok=True)
+            from ..table_citations import apply_table_citations
+
             df = pd.read_csv(csv_path).dropna(how="all")
+            df = apply_table_citations(
+                df, self.cite_numbers, Path(csv_path).name, self.used_cite_numbers
+            )
             table_params = self._prepare_table_parameters(params, df)
             self._df_to_pdf(df, str(output_path), **table_params)
             out_rel = "/".join(output_path.parts[-2:])

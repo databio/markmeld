@@ -1001,6 +1001,10 @@ class Target:
                     options_array.append("--metadata=suppress-bibliography:true")
                 if meta.get("bibliography-only"):
                     options_array.append("--metadata=bibliography-only:true")
+                if meta.get("_cite_numbers_out"):
+                    options_array.append(
+                        f"--metadata=citation_numbers_out:{meta['_cite_numbers_out']}"
+                    )
         elif "citeproc" in meta and meta["citeproc"]:
             options_array.append("--citeproc")
 
@@ -1390,6 +1394,11 @@ class MarkdownMelder:
             # Initialize Google Drive processor with cache root
             _LOGGER.info(f"MM | Using cache root from config: {self.get_cache_root()}")
             gdp = self._gdrive_processor()
+            held_doc: list[str] = []  # the Doc whose lock is held while its tables are drawn
+            if getattr(gdp, "figure_converter", None) is not None:
+                gdp.figure_converter.cite_numbers = self._table_cite_numbers(
+                    tgt.target_name, gdp, google_docs, held_doc
+                )
 
             md_content = {}
 
@@ -1428,6 +1437,7 @@ class MarkdownMelder:
                 )
                 # Per-doc lock: concurrent builds sharing this doc wait here,
                 # then see fresh digests and skip re-conversion.
+                held_doc[:] = [doc_id]
                 with gdp.cache_manager.doc_lock(doc_id):
                     if self.offline:
                         result = gdp.convert_document(doc_id)
@@ -1457,6 +1467,17 @@ class MarkdownMelder:
                         _LOGGER.warning(
                             f"MM | Failed to process {len(results['failed'])} figures/CSVs for '{var_name}'"
                         )
+
+            # Tables that printed citation numbers: have consistent-citations
+            # report pandoc's numbers so the build can check them.
+            used = getattr(getattr(gdp, "figure_converter", None), "used_cite_numbers", None)
+            if used:
+                tgt.meta["_table_cite_numbers"] = dict(used)
+                tgt.meta["_cite_numbers_out"] = str(
+                    Path(self.get_cache_root()).resolve()
+                    / "_cite_numbers"
+                    / f"{tgt.target_name}.json"
+                )
 
             # Transform target data: preserve existing fields (like variables),
             # remove processed google_docs, add md_content
@@ -1682,6 +1703,76 @@ class MarkdownMelder:
         )
         return tgt
 
+    def _table_cite_numbers(
+        self, target_name: str, gdp: Any, google_docs: dict, held_doc: list[str]
+    ):
+        """A callable giving ``{cite key: number}`` for tables that cite papers.
+
+        Numbers follow the consistent-citations rule (first appearance across
+        the citation group's sources, in group order); a target outside a group
+        uses its own Docs. Computed once, on first use, from the cached Doc
+        text, so tables without citations cost nothing. The Doc being converted
+        is read without re-taking its lock (``held_doc``), which this process
+        already holds.
+        """
+        box: dict[str, Any] = {}
+
+        def doc_text(doc_id: str) -> str | None:
+            if gdp.cached_doc_path(doc_id).exists():
+                return gdp.with_table_cites(doc_id, gdp.cached_doc_text(doc_id))
+            if not self.offline and doc_id not in held_doc:
+                return Path(self._gdoc_citation_source(gdp, doc_id, False)).read_text(
+                    encoding="utf-8"
+                )
+            _LOGGER.warning(f"MM | Table citations: Google Doc {doc_id} is not in the cache")
+            return None
+
+        def texts() -> list[str]:
+            group = self._citation_group_map.get(target_name)
+            if group is None:
+                ids = [v for k, v in google_docs.items() if k != "folder_id" and v]
+                return [t for t in map(doc_text, ids) if t is not None]
+            out: list[str] = []
+            seen_paths: set[str] = set()
+            seen_docs: set[str] = set()
+            for sibling_name in self.cfg["citation_groups"][group]:
+                if sibling_name not in self.cfg.get("targets", {}):
+                    continue
+                sib = Target(self.cfg, sibling_name).meta
+                data = sib.get("data", {}) or {}
+                workpath = sib.get("_workpath", os.path.dirname(self.cfg.get("_cfg_file_path", "")))
+                for md_path in (data.get(MD_FILES_KEY) or {}).values():
+                    abs_path = (
+                        md_path
+                        if os.path.isabs(md_path)
+                        else os.path.normpath(os.path.join(workpath, md_path))
+                    )
+                    if abs_path not in seen_paths and os.path.exists(abs_path):
+                        seen_paths.add(abs_path)
+                        out.append(Path(abs_path).read_text(encoding="utf-8"))
+                if sib.get(TARGET_TYPE_KEY) == GOOGLE_DOC_TARGET_TYPE:
+                    for var, doc_id in (data.get(GOOGLE_DOCS_KEY) or {}).items():
+                        if var == "folder_id" or not doc_id or doc_id in seen_docs:
+                            continue
+                        seen_docs.add(doc_id)
+                        text = doc_text(doc_id)
+                        if text is not None:
+                            out.append(text)
+            return out
+
+        def numbers() -> dict[str, int] | None:
+            if "numbers" not in box:
+                from .table_citations import citation_numbers
+
+                try:
+                    box["numbers"] = citation_numbers(texts())
+                except Exception as e:
+                    _LOGGER.error(f"MM | Table citations: could not number citations: {e}")
+                    box["numbers"] = None
+            return box["numbers"]
+
+        return numbers
+
     def _gdoc_citation_source(self, gdp: Any, doc_id: str, force_refresh: bool) -> str:
         """Fetch (cache-aware) a Google Doc's markdown and write it to a stable,
         absolute path the consistent-citations filter can read.
@@ -1701,6 +1792,8 @@ class MarkdownMelder:
                     update_figure_paths=False,
                     force_refresh=force_refresh,
                 )
+            if hasattr(gdp, "with_table_cites"):
+                content = gdp.with_table_cites(doc_id, content)
             out = Path(self.get_cache_root()).resolve() / doc_id / "citation_source.md"
             out.parent.mkdir(parents=True, exist_ok=True)
             tmp = atomic_replace_target(out)
@@ -2447,10 +2540,47 @@ class MarkdownMelder:
                     tgt.melded_output = append_bibliography_block(
                         tgt.melded_output, tgt.meta.get("bibliography")
                     )
+                numbers_out = tgt.meta.get("_cite_numbers_out")
+                if numbers_out:
+                    Path(numbers_out).parent.mkdir(parents=True, exist_ok=True)
+                    Path(numbers_out).unlink(missing_ok=True)
                 tgt.returncode, tgt.stdout, tgt.stderr = run_cmd(
                     cmd_fmt, tgt.melded_output.encode(), tgt.meta["_workpath"]
                 )
+                if tgt.returncode == 0 and tgt.meta.get("_table_cite_numbers"):
+                    self._check_table_cite_numbers(tgt)
         return tgt
+
+    @staticmethod
+    def _check_table_cite_numbers(tgt: "Target") -> None:
+        """Fail the target if a table printed a citation number pandoc did not use."""
+        import json
+
+        from .table_citations import check_cite_numbers
+
+        path = Path(tgt.meta.get("_cite_numbers_out", ""))
+        if not tgt.meta.get("_cite_numbers_out") or not path.exists():
+            _LOGGER.warning(
+                "MM | Table citation numbers not checked: pandoc reported no numbers "
+                "(is the target in a citation group, with a numbered citation style?)"
+            )
+            return
+        bad = check_cite_numbers(
+            tgt.meta["_table_cite_numbers"], json.loads(path.read_text(encoding="utf-8"))
+        )
+        if bad:
+            detail = "; ".join(f"@{k}: table {t}, text {p}" for k, (t, p) in bad.items())
+            msg = f"Table citation numbers differ from pandoc's: {detail}"
+            _LOGGER.error(f"MM | {msg}")
+            tgt.returncode = 1
+            if isinstance(tgt.stderr, bytes):
+                tgt.stderr += f"\n{msg}\n".encode()
+            else:
+                tgt.stderr = f"{tgt.stderr or ''}\n{msg}\n"
+        else:
+            _LOGGER.info(
+                f"MM | Table citation numbers match pandoc's ({len(tgt.meta['_table_cite_numbers'])} keys)"
+            )
 
     def build_target_in_loop(
         self,

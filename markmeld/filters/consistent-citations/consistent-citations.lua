@@ -9,6 +9,15 @@
 --                           in the citation group (including the current document)
 --   suppress-bibliography:  if true, remove the bibliography from output
 --   bibliography-only:      if true, output ONLY the bibliography
+--
+--   citation_numbers_out:   if set, a path; the number citeproc gave each key
+--                           is written there as JSON ({"key": 12, ...})
+--
+-- A span with class "hidden-cites", e.g. [@a; @b]{.hidden-cites}, is numbered
+-- and listed in the bibliography like any citation, then removed from the
+-- output. markmeld adds one to the caption of each table drawn from a CSV or a
+-- Google Sheet whose cells cite papers, and checks the numbers it printed in
+-- the table against citation_numbers_out (see markmeld/table_citations.py).
 
 -- Require pandoc >= 2.1 (uses pandoc.utils.citeproc if >= 2.19.1, else shells out)
 if PANDOC_VERSION == nil then
@@ -176,6 +185,31 @@ local function collect_and_inject_phantoms(doc)
   return doc
 end
 
+--- Write {key: number} from the bibliography citeproc built (numbered styles only).
+local function write_citation_numbers(doc, path)
+  local numbers = {}
+  pandoc.walk_block(pandoc.Div(doc.blocks), {
+    Div = function(div)
+      local key = div.identifier:match("^ref%-(.+)$")
+      if not key then return nil end
+      pandoc.walk_block(div, {
+        Span = function(span)
+          if numbers[key] == nil and span.classes:includes("csl-left-margin") then
+            numbers[key] = tonumber(pandoc.utils.stringify(span):match("%d+"))
+          end
+        end
+      })
+    end
+  })
+  local fh = io.open(path, "w")
+  if not fh then
+    io.stderr:write("consistent-citations: WARNING: cannot write " .. path .. "\n")
+    return
+  end
+  fh:write(pandoc.json.encode(numbers))
+  fh:close()
+end
+
 --- Phase 3-4: Run citeproc internally and strip phantom output.
 local function run_citeproc_and_cleanup(doc)
   local sources = meta_list_to_strings(doc.meta.citation_group_sources)
@@ -183,8 +217,22 @@ local function run_citeproc_and_cleanup(doc)
     return nil
   end
 
+  -- To report the numbers, citeproc must build the bibliography even when it
+  -- is suppressed; phase 5 then removes it as usual.
+  local numbers_out = doc.meta.citation_numbers_out
+  numbers_out = numbers_out and pandoc.utils.stringify(numbers_out) or ""
+  local suppressed = doc.meta["suppress-bibliography"]
+  if numbers_out ~= "" then
+    doc.meta["suppress-bibliography"] = nil
+  end
+
   -- Run citeproc on the document (which now includes phantom citations)
   doc = run_citeproc(doc)
+
+  if numbers_out ~= "" then
+    write_citation_numbers(doc, numbers_out)
+    doc.meta["suppress-bibliography"] = suppressed
+  end
 
   -- Remove the phantom div from the output
   local cleaned_blocks = pandoc.List()
@@ -203,6 +251,17 @@ local function run_citeproc_and_cleanup(doc)
     end
   end
   doc.blocks = cleaned_blocks
+
+  -- Citations kept only for their numbers: remove them now that citeproc is done
+  doc.blocks = pandoc.walk_block(pandoc.Div(doc.blocks), {
+    Span = function(span)
+      for _, cls in ipairs(span.classes) do
+        if cls == "hidden-cites" then
+          return {}
+        end
+      end
+    end
+  }).content
 
   return doc
 end
