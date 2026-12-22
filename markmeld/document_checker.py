@@ -17,10 +17,13 @@ class FigureReference(NamedTuple):
 
     Attributes:
         text: The reference text like "(Fig. 3B)".
-        figure_num: The figure number like "3" or "S2" or label like "fig:methods".
+        figure_num: The figure number like "3" or label like "fig:methods". A supplementary
+            figure is "S2", whether the text says "Figure S2" or "Supplementary Figure 2".
         panels: Panel letters like "B" or "B-D" or empty string.
         line_num: Line number in document.
         context: Surrounding text for context.
+        in_parentheses: The reference sits inside parentheses on its line, also when it
+            is not the first item there, as in "(Figure 2C and Supplementary Figure 4)".
     """
 
     text: str
@@ -28,6 +31,30 @@ class FigureReference(NamedTuple):
     panels: str
     line_num: int
     context: str
+    in_parentheses: bool = False
+
+
+# "Supplementary Figure 2", "Supplemental Fig. 2", "Suppl. Fig. 2", "Supp. Figure 2"
+_SUPP_PREFIX = r"(?:Supp(?:lementa(?:l|ry)|l)?\.?\s+)"
+_SUPP_START = re.compile(rf"^{_SUPP_PREFIX}", re.IGNORECASE)
+
+
+def _supplementary(number: str, prefixed: bool) -> str:
+    """'2' after a "Supplementary" prefix is supplementary figure 'S2'."""
+    if prefixed and number and not number.upper().startswith("S"):
+        return f"S{number}"
+    return number
+
+
+def _in_parentheses(line: str, start: int) -> bool:
+    """Is position ``start`` of ``line`` inside an open parenthesis?"""
+    depth = 0
+    for ch in line[:start]:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+    return depth > 0
 
 
 @dataclass
@@ -98,22 +125,22 @@ class DocumentChecker:
                 return (label, panels)
 
         # Handle regular figure references
-        # Match patterns like "Fig. 3B", "Figure S2", "Supplemental Figure 2"
+        # Match patterns like "Fig. 3B", "Figure S2", "Supplementary Figure 2" (-> "S2")
         # Now also handles spaces before panels
         patterns = [
             # Standard format with optional space before panel
-            r"(?:Supplemental\s+)?Fig(?:ure)?\.?\s*(S?\d+)\s*([A-Z](?:-[A-Z])?)?",
+            rf"(?P<supp>{_SUPP_PREFIX})?Fig(?:ure)?\.?\s*(?P<num>S?\d+)\s*(?P<panels>[A-Z](?:-[A-Z])?)?",
             # Handle single panel letter
-            r"(?:Supplemental\s+)?Fig(?:ure)?\.?\s*(S?\d+)\s*([A-Z])",
+            rf"(?P<supp>{_SUPP_PREFIX})?Fig(?:ure)?\.?\s*(?P<num>S?\d+)\s*(?P<panels>[A-Z])",
             # Handle comma-separated panels like "3B, 3C"
-            r"(\d+)\s*([A-Z](?:\s*,\s*[A-Z])*)",
+            r"(?P<num>\d+)\s*(?P<panels>[A-Z](?:\s*,\s*[A-Z])*)",
         ]
 
         for pattern in patterns:
             match = re.search(pattern, ref_text, re.IGNORECASE)
             if match:
-                figure_num = match.group(1)
-                panels = match.group(2) if len(match.groups()) > 1 and match.group(2) else ""
+                figure_num = _supplementary(match["num"], bool(match.groupdict().get("supp")))
+                panels = match["panels"] or ""
                 # Clean up panels - remove spaces
                 if panels:
                     panels = panels.replace(" ", "")
@@ -132,33 +159,35 @@ class DocumentChecker:
         """
         # First try to find all complete figure references with "Fig." prefix
         # Pattern to match "Fig. X" or "Figure X" with optional panel
-        complete_fig_pattern = r"Fig(?:ure)?\.?\s*(S?\d+)([A-Z](?:-[A-Z])?)?"
+        complete_fig_pattern = rf"({_SUPP_PREFIX})?Fig(?:ure)?\.?\s*(S?\d+)([A-Z](?:-[A-Z])?)?"
         complete_matches = list(re.finditer(complete_fig_pattern, ref_text, re.IGNORECASE))
 
         if len(complete_matches) > 1:
-            # Multiple complete figure references like "(Fig. 2C, Fig. S2)"
+            # Multiple complete figure references like "(Fig. 2C, Supplementary Fig. 2)"
             refs = []
             for match in complete_matches:
-                fig_num = match.group(1)
-                panel = match.group(2) or ""
+                fig_num = _supplementary(match.group(2), bool(match.group(1)))
+                panel = match.group(3) or ""
                 refs.append((fig_num, panel))
             return refs
 
         # Fall back to original abbreviated format handling: "(Fig. 3A, 3B)" or "(Fig. S3, S4)"
-        # Pattern: Fig. followed by figure number, then comma-separated additional refs
-        pattern = r"\(?\s*Fig(?:ure)?\.?\s*(S?\d+)([A-Z](?:-[A-Z])?)?(?:\s*,\s*([S\d]+[A-Z]?(?:-[A-Z])?(?:\s*,\s*[S\d]+[A-Z]?(?:-[A-Z])?)*))?\)?"
+        # Pattern: Fig. followed by figure number, then comma-separated additional refs.
+        # A "Supplementary" prefix covers the whole list: "(Supplementary Fig. 3, 4)".
+        pattern = rf"\(?\s*({_SUPP_PREFIX})?Fig(?:ure)?\.?\s*(S?\d+)([A-Z](?:-[A-Z])?)?(?:\s*,\s*([S\d]+[A-Z]?(?:-[A-Z])?(?:\s*,\s*[S\d]+[A-Z]?(?:-[A-Z])?)*))?\)?"
 
         match = re.match(pattern, ref_text, re.IGNORECASE)
-        if match and match.group(3):  # Has comma-separated parts
+        if match and match.group(4):  # Has comma-separated parts
             refs = []
+            supp = bool(match.group(1))
 
             # First figure
-            fig_num = match.group(1)
-            panel = match.group(2) or ""
+            fig_num = _supplementary(match.group(2), supp)
+            panel = match.group(3) or ""
             refs.append((fig_num, panel))
 
             # Additional figures
-            additional = match.group(3)
+            additional = match.group(4)
             if additional:
                 # Split by comma and process each
                 for part in additional.split(","):
@@ -171,7 +200,9 @@ class DocumentChecker:
                         # Parse figure number and optional panel
                         num_match = re.match(r"^(S?\d+)([A-Z](?:-[A-Z])?)?$", part)
                         if num_match:
-                            refs.append((num_match.group(1), num_match.group(2) or ""))
+                            refs.append(
+                                (_supplementary(num_match.group(1), supp), num_match.group(2) or "")
+                            )
 
             return refs if len(refs) > 1 else None
 
@@ -208,7 +239,7 @@ class DocumentChecker:
             # Order matters! More specific patterns should come first to avoid being masked by general ones
             patterns = [
                 # Context phrases (including "shown in") - MUST come first to capture the full phrase
-                r"(?:as\s+shown\s+in\s+|see\s+|shown\s+in\s+|described\s+in\s+|illustrated\s+in\s+)Fig(?:ure)?\.?\s*(?:\\ref\{[^}]+\}|S?\d+)[A-Z]?(?:-[A-Z])?",
+                rf"(?:as\s+shown\s+in\s+|see\s+|shown\s+in\s+|described\s+in\s+|illustrated\s+in\s+){_SUPP_PREFIX}?Fig(?:ure)?\.?\s*(?:\\ref\{{[^}}]+\}}|S?\d+)[A-Z]?(?:-[A-Z])?",
                 # LaTeX ref style with panel - NO space allowed before panel letter
                 # Include optional parentheses in capture
                 r"\(?\s*Fig(?:ure)?\.?\s*\\ref\{[^}]+\}[A-Z]?(?:-[A-Z])?\)?",
@@ -216,11 +247,12 @@ class DocumentChecker:
                 r"\(\s*Fig(?:ure)?\.?\s*\\ref\{[^}]+\}\s+[A-Z]?\)",
                 # Multi-panel references in parentheses - MUST come before simple pattern
                 # Matches "(Fig. 3A, 3B)" or "(Fig. S3, S4)" etc.
-                r"\(\s*Fig(?:ure)?\.?\s*S?\d+[A-Z]?(?:-[A-Z])?(?:\s*,\s*(?:Fig(?:ure)?\.?\s*)?[S\d]+[A-Z]?(?:-[A-Z])?)*\s*\)",
+                rf"\(\s*{_SUPP_PREFIX}?Fig(?:ure)?\.?\s*S?\d+[A-Z]?(?:-[A-Z])?(?:\s*,\s*(?:{_SUPP_PREFIX}?Fig(?:ure)?\.?\s*)?[S\d]+[A-Z]?(?:-[A-Z])?)*\s*\)",
                 # Simple figure references (parenthetic or not) - catches figures anywhere including inside parentheses
                 # This will match Fig. 2C even when preceded by other text like "AUC >98%; Fig. 2C"
                 # Include optional parentheses in capture
-                r"\(?\s*(?:Supplemental\s+)?Fig(?:ure)?\.?\s*S?\d+[A-Z]?(?:-[A-Z])?\)?",
+                # "Supplementary Figure 3" is supplementary figure S3, not Figure 3
+                rf"\(?\s*{_SUPP_PREFIX}?Fig(?:ure)?\.?\s*S?\d+[A-Z]?(?:-[A-Z])?\)?",
             ]
 
             for pattern in patterns:
@@ -238,6 +270,9 @@ class DocumentChecker:
                     # Clean up the reference text (remove trailing punctuation that's not part of parentheses)
                     if ref_text and ref_text[-1] in ",;" and not ref_text.startswith("("):
                         ref_text = ref_text[:-1]
+
+                    # Inside parentheses: "(Fig. 2)", or a later item of "(Fig. 2C and Fig. 4)"
+                    in_parens = ref_text.startswith("(") or _in_parentheses(line, match.start())
 
                     # Check if this is a multi-figure reference
                     multi_refs = self.parse_multi_figure_reference(ref_text)
@@ -259,6 +294,7 @@ class DocumentChecker:
                                     line_num,
                                     context,
                                     match.start(),  # Track position within line for sorting
+                                    in_parens,
                                 )
                             )
                     else:
@@ -280,6 +316,7 @@ class DocumentChecker:
                                     line_num,
                                     context,
                                     match.start(),  # Track position within line for sorting
+                                    in_parens,
                                 )
                             )
 
@@ -288,7 +325,9 @@ class DocumentChecker:
         references.sort(key=lambda x: (x[3], x[5]))
 
         # Convert to FigureReference NamedTuple (removing position element)
-        return [FigureReference(ref[0], ref[1], ref[2], ref[3], ref[4]) for ref in references]
+        return [
+            FigureReference(ref[0], ref[1], ref[2], ref[3], ref[4], ref[6]) for ref in references
+        ]
 
     def extract_figure_labels(self, markdown_content: str) -> dict[str, tuple[int, str]]:
         r"""Extract figure label definitions from figure captions.
@@ -389,7 +428,7 @@ class DocumentChecker:
         label_references = []  # Track label-based references separately
 
         for ref in references:
-            ref_text, fig_num, panels, line_num, context = ref
+            ref_text, fig_num, panels, line_num, context = ref[:5]
 
             # Handle LaTeX label references
             if "\\ref{" in str(ref_text):
@@ -624,7 +663,7 @@ class DocumentChecker:
         figure_panels = {}  # figure_num -> {panel -> (line, context)}
 
         for ref in references:
-            ref_text, fig_num, panels, line_num, context = ref
+            ref_text, fig_num, panels, line_num, context = ref[:5]
 
             # Skip LaTeX references with labels for now
             if "\\ref{" in str(fig_num):
@@ -741,14 +780,14 @@ class DocumentChecker:
 
         # Check for non-parenthetic references that might need parentheses
         for ref in references:
-            ref_text, fig_num, panels, line_num, context = ref
+            ref_text, fig_num, panels, line_num, context = ref[:5]
 
             # Skip if it's in a figure caption (starts with **)
             if context.startswith("**"):
                 continue
 
-            # Check if ref_text starts with '(' or if it's within parentheses in the context
-            in_parentheses = ref_text.startswith("(")
+            # Check if ref_text starts with '(' or if it's within parentheses on its line
+            in_parentheses = ref_text.startswith("(") or getattr(ref, "in_parentheses", False)
 
             # If ref_text doesn't start with '(', check if it appears within parentheses in context
             if not in_parentheses and context:
@@ -779,7 +818,8 @@ class DocumentChecker:
                 ref_lower = ref_text.lower()
                 if not any(ref_lower.startswith(ctx) for ctx in acceptable_starts):
                     # For standalone "Figure X" references, check context
-                    if ref_lower.startswith("fig"):
+                    # ("Supplementary Figure X" is one too)
+                    if _SUPP_START.sub("", ref_lower).startswith("fig"):
                         # This is a standalone figure reference - warn about it
                         warnings.append(
                             {
@@ -815,7 +855,7 @@ class DocumentChecker:
         prefix_examples = {"Fig.": [], "Figure": [], "Fig": []}
 
         for ref in references:
-            ref_text, fig_num, panels, line_num, context = ref
+            ref_text, fig_num, panels, line_num, context = ref[:5]
 
             # Skip LaTeX references as they might have different patterns
             if "\\ref{" in ref_text:
@@ -958,7 +998,7 @@ class DocumentChecker:
         unique_figures = set()
         unique_figure_bases = set()  # Just the figure numbers without panels
         for ref in references:
-            _, fig_num, panels, _, _ = ref
+            _, fig_num, panels, _, _ = ref[:5]
             if "\\ref{" not in str(fig_num):
                 # Add the full figure+panel combination
                 if panels:
@@ -974,7 +1014,7 @@ class DocumentChecker:
         # List first occurrences - SORTED BY LINE NUMBER
         first_occurrences = {}
         for ref in references:
-            ref_text, fig_num, panels, line_num, context = ref
+            ref_text, fig_num, panels, line_num, context = ref[:5]
             # Create a unique key for each figure+panel combination
             if panels:
                 key = f"{fig_num}_{panels}"

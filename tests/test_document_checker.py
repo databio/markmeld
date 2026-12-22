@@ -130,6 +130,24 @@ EXTRACT_CASES = [
         [("4", "C"), ("5", "A"), ("6", "B")],
         id="figure_with_text_before_it_in_parentheses",
     ),
+    pytest.param(
+        """
+        Same top sets (Figure 2C, Supplementary Figure 3 and Supplementary Figure 4).
+        Loading took 15.2 s (Supplemental Fig. 2A) and less in v2 (Suppl. Fig. 2B, 2C).
+        Both are listed (Figure 2D, Supplementary Figure 5).
+        """,
+        [
+            ("2", "C"),
+            ("S3", ""),
+            ("S4", ""),
+            ("S2", "A"),
+            ("S2", "B"),
+            ("S2", "C"),
+            ("2", "D"),
+            ("S5", ""),
+        ],
+        id="supplementary_prefix_is_its_own_numbering",
+    ),
 ]
 
 
@@ -159,7 +177,9 @@ PARSE_FIGURE_REFERENCE_CASES = [
     ("(Figure 2A)", ("2", "A")),
     ("(Fig. 3B-D)", ("3", "B-D")),
     ("Figure S1", ("S1", "")),
-    ("(Supplemental Figure 2)", ("2", "")),
+    ("(Supplemental Figure 2)", ("S2", "")),
+    ("Supplementary Figure 3B", ("S3", "B")),
+    ("Supplementary Figure S3", ("S3", "")),
     ("Figure \\ref{fig:test}", ("fig:test", "")),
     ("Figure \\ref{fig:test}C", ("fig:test", "C")),
 ]
@@ -217,6 +237,21 @@ WARNING_CASES = [
         """,
         [],
         id="acceptable_contexts_no_warning",
+    ),
+    pytest.param(
+        """
+        Same top sets by odds ratio (Figure 2C, Supplementary Figure 3 and Supplementary Figure 4). When every request waited.
+        Fewer false positives than LOLA (0.84 against 0.92; Figure 2D and Supplementary Figure 5). On 14 files.
+        """,
+        [],
+        id="later_items_of_a_parenthesized_list_no_warning",
+    ),
+    pytest.param(
+        """
+        Supplementary Figure 3 shows the data.
+        """,
+        [("no_parentheses", "S3")],
+        id="standalone_supplementary_figure_warns",
     ),
 ]
 
@@ -390,6 +425,14 @@ PANEL_ORDER_CASES = [
         """,
         [],
         id="complete_sequence_no_violations",
+    ),
+    pytest.param(
+        """
+        Main figure (Figure 2A, 2B).
+        Peak memory (Supplementary Figure 2C).
+        """,
+        [("missing_panel_A", "S2", None)],
+        id="supplementary_panels_are_not_main_figure_panels",
     ),
 ]
 
