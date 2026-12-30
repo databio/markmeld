@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("googleapiclient")
+
 import markmeld.google_drive
 from markmeld import MarkdownMelder
 from markmeld.exceptions import OfflineError
@@ -44,8 +46,7 @@ class FakeDrive:
     def install(self, gdp):
         gdp.offline = False
         gdp.get_metadata = self.get_metadata
-        gdp._document_has_suggestions = lambda doc_id: self.call("suggestions", doc_id) or False
-        gdp._download_first_tab = lambda doc_id: self.call("doc", doc_id) or DOC_MD
+        gdp._fetch_google_doc = lambda doc_id: self.call("doc", doc_id) or (DOC_MD, False)
         gdp._find_subfolder_by_name = lambda parent, name: self.call("subfolder", name) or "FIGS"
         gdp._list_all_files_in_folder = self.list_folder
         gdp.find_file_in_drive = self.find_file
@@ -190,10 +191,7 @@ def test_second_fetch_downloads_nothing_unchanged(tmp_path, drive):
     assert len(again) == len(downloads)
 
 
-def test_offline_build_with_empty_cache_fails_with_offline_error(tmp_path, monkeypatch, caplog):
-    import logging
-
-    from markmeld import melder
+def test_offline_build_with_empty_cache_fails_with_offline_error(tmp_path, monkeypatch, melder_log):
     from markmeld.melder import Target
 
     monkeypatch.delenv("MM_GOOGLE_DRIVE_CREDENTIALS", raising=False)
@@ -202,25 +200,16 @@ def test_offline_build_with_empty_cache_fails_with_offline_error(tmp_path, monke
     with pytest.raises(OfflineError, match="DOC1 is not in the cache"):
         mm.preprocess_google_doc(Target(cfg, "t"))
 
-    melder._LOGGER.addHandler(caplog.handler)
-    level = melder._LOGGER.level
-    melder._LOGGER.setLevel(logging.INFO)
-    try:
-        assert mm.build_target("t", vardump=True, report=False) is None
-    finally:
-        melder._LOGGER.setLevel(level)
-        melder._LOGGER.removeHandler(caplog.handler)
-    assert "Offline build of 't' failed" in caplog.text
-    assert "not in the cache" in caplog.text
+    assert mm.build_target("t", vardump=True, report=False) is None
+    assert "Offline build of 't' failed" in melder_log.text
+    assert "not in the cache" in melder_log.text
 
 
 def test_offline_refuses_url_never_fetched(tmp_path):
-    from markmeld.melder import process_data
+    from markmeld.inputs import process_data
 
     with pytest.raises(OfflineError, match="never fetched"):
         process_data({"md_files": {"x": NOTES_URL}}, str(tmp_path), remote_cache=str(tmp_path))
-    with pytest.raises(OfflineError, match="remote_notes"):
-        process_data({"remote_notes": {"x": "n1"}}, str(tmp_path), remote_cache=str(tmp_path))
 
 
 def test_offline_authormark_reads_only_the_cache(tmp_path):
@@ -258,6 +247,16 @@ def test_offline_processor_reads_no_credentials_and_refuses_google(tmp_path, mon
         gdp.download_file("X", str(tmp_path / "x"))
 
 
+def test_doc_figure_path_cannot_climb_out_of_the_doc_cache(tmp_path):
+    gdp = RealGDP(cache_root=tmp_path / "cache", offline=True)
+    FakeDrive().install(gdp)
+    gdp._fetch_google_doc = lambda doc_id: ("![](fig/../../escape.svg)\n", False)
+    gdp._list_all_files_in_folder = lambda folder_id: [{"id": "PLOT", "name": "escape.svg"}]
+    res = gdp.fetch_document(DOC_ID, FOLDER)
+    assert not res["results"]["downloaded"]
+    assert not list(tmp_path.rglob("escape*"))
+
+
 def test_fetch_walks_prebuild_and_citation_siblings(tmp_path, drive):
     cfg = _cfg(tmp_path, "cache")
     cfg["targets"]["pre"] = dict(cfg["targets"]["t"])
@@ -274,7 +273,7 @@ def test_fetch_walks_prebuild_and_citation_siblings(tmp_path, drive):
     text = "\n".join(fetched)
     assert "DOC2" in text and "DOC3" in text
     gdp = RealGDP(cache_root=tmp_path / "cache", offline=True)
-    assert gdp.cached_doc_text("DOC3").strip() == DOC_MD.strip()
+    assert gdp.cache_manager.cached_doc_text("DOC3").strip() == DOC_MD.strip()
 
 
 MD_FILE = (
@@ -294,8 +293,7 @@ class FakeMarkdownDrive(FakeDrive):
         def no_docs_api(doc_id):
             raise AssertionError("the Docs API was called for a markdown file")
 
-        gdp._document_has_suggestions = no_docs_api
-        gdp._download_first_tab = no_docs_api
+        gdp._fetch_google_doc = no_docs_api
 
     def get_metadata(self, file_id):
         return {**super().get_metadata(file_id), "mimeType": "text/markdown"}

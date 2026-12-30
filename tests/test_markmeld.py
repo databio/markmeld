@@ -7,12 +7,6 @@ import markmeld
 
 today = date.today().strftime("%Y-%m-%d")
 
-# We want our logger to print verbosely during testing
-N_LOGGING_FMT = "%(filename)12.12s:%(funcName)16.16s:%(lineno)4.4d |%(levelname)5.5s| %(message)s "
-import logmuse
-
-_LOGGER = logmuse.init_logger(name="markmeld", level="DEBUG", datefmt="%H:%M:%S", fmt=N_LOGGING_FMT)
-
 
 def compare_to_file(file, string_to_compare):
     with open(file) as f:
@@ -20,14 +14,13 @@ def compare_to_file(file, string_to_compare):
         assert file_contents == string_to_compare
 
 
-def test_output():
-    cfg = markmeld.load_config_file("demo/null.yaml")
-    x = markmeld.MarkdownMelder(cfg)
-    res = x.build_target("default", print_only=True)
-    assert res is not None
-    assert res.melded_output is not None
-    assert len(res.melded_output) > 0
+def test_demo_renders():
+    cfg = markmeld.load_config_file("demo/_markmeld.yaml")
+    res = markmeld.MarkdownMelder(cfg).build_target("default", print_only=True)
     assert res.returncode == 0
+    assert "15 things, and a person named The sundance kid" in res.melded_output
+    assert "frontmatter: text_property_value" in res.melded_output
+    assert "Here is some text" in res.melded_output
 
 
 def test_cli():
@@ -48,7 +41,7 @@ def test_MarkdownMelder_demo():
     x = markmeld.MarkdownMelder(cfg)
 
     res = x.build_target("default", print_only=True)
-    compare_to_file("demo/rendered.md", res.melded_output)
+    compare_to_file("tests/test_data/_markmeld_basic_expected.md", res.melded_output)
 
     outfile = f"tests/test_data/{today}_demo_output.txt"
     try:

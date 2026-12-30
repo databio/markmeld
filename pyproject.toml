@@ -4,27 +4,27 @@ build-backend = "hatchling.build"
 
 [project]
 name = "markmeld"
-dynamic = ["version"]
-description = "Markmeld is a markup melder that combines structured yaml or markdown data into templated markdown output using jinja2."
+version = "0.4.0"
+description = "Merge YAML and markdown content with Jinja2 templates to build PDF, HTML and other documents."
 readme = "README.md"
 license = "BSD-2-Clause"
-requires-python = ">=3.10"
-keywords = ["bioinformatics", "sequencing", "ngs"]
+requires-python = ">=3.11"
+keywords = ["markdown", "jinja2", "pandoc", "yaml", "documents"]
 authors = [
     { name = "Nathan Sheffield", email = "nsheff@virginia.edu" },
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
     "License :: OSI Approved :: BSD License",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
-    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Text Processing :: Markup :: Markdown",
+    "Topic :: Documentation",
 ]
 dependencies = [
-    "jinja2>=3.1",
+    "jinja2>=3.1.6",  # older 3.1.x have sandbox escapes (CVE-2024-56326, CVE-2025-27516)
     "logmuse",
     "python-frontmatter",
     "pyyaml",
@@ -36,17 +36,15 @@ dependencies = [
 google = [
     "google-auth",
     "google-api-python-client",
-    "google-auth-oauthlib",
-    "google-auth-httplib2",
 ]
-authormark = [
-    "authormark-client>=0.1",
+# CSV figures and `mm csv2pdf`: tables drawn as PDFs. SVG figures also need inkscape.
+tables = [
+    "pandas",
+    "weasyprint>=69",
 ]
 test = [
     "pytest>7.1",
-]
-docs = [
-    "mkdocs>=1.2.2",
+    "markmeld[google,tables]",
 ]
 
 [project.scripts]
@@ -54,16 +52,20 @@ mm = "markmeld.cli:main"
 
 [project.urls]
 Homepage = "https://docs.databio.org/markmeld/"
-
-[tool.hatch.version]
-path = "markmeld/__init__.py"
+Repository = "https://github.com/databio/markmeld"
+Issues = "https://github.com/databio/markmeld/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["markmeld"]
+
+[dependency-groups]
+dev = [
+    "ruff==0.17.8",
+]
 
 [tool.ruff]
 line-length = 100
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]
-ignore = ["F403", "F405", "E501", "E402"]
+ignore = ["E501", "E402"]

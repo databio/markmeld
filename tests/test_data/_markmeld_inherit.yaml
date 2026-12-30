@@ -1,5 +1,5 @@
 version: 2
-output_file: "{_today}_demo_output.pdf"
+output_file: "{today}_demo_output.pdf"
 targets:
   test_process_md:
     jinja_template: templates/md_test.jinja

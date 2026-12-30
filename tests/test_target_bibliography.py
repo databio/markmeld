@@ -24,6 +24,8 @@ from markmeld import MarkdownMelder
 from markmeld.exceptions import ConfigError
 from markmeld.melder import Target
 
+from .fakes import fake_gdp
+
 BIB_SRC = Path(__file__).parent / "test_data" / "citation_groups" / "references.bib"
 
 
@@ -115,7 +117,7 @@ def test_relative_bibliography_resolves_against_defpath(tmp_path):
 
 
 def test_relative_bibliography_not_found_stays_relative(tmp_path):
-    """Left for pandoc's --resource-path (sciquill's project cache)."""
+    """Left for pandoc's --resource-path."""
     melded = _vardump(tmp_path, {"t": {"command": None, "bibliography": "bib/references.bib"}})
     assert melded["bibliography"] == "bib/references.bib"
 
@@ -207,24 +209,11 @@ def test_bibliography_placeholder_in_custom_command_works(tmp_path):
 DOC_WITH_BIB = "Title notes\n\n---\nbibliography: doc.bib\n---\n\nCites [@a].\n"
 
 
-class _FakeCache:
-    cache_root = Path("/nonexistent")
-
-    def doc_lock(self, doc_id):
-        import contextlib
-
-        return contextlib.nullcontext()
-
-
-class _FakeGDP:
-    def __init__(self, cache_root=".cache", **kwargs):
-        self.cache_manager = _FakeCache()
-
-    def process_document_figures(self, doc_id, folder_id=None, **kwargs):
-        return {"document": DOC_WITH_BIB, "results": {}}
+_FakeGDP = fake_gdp(DOC_WITH_BIB)
 
 
 def _gdoc_build(tmp_path, **cfg):
+    pytest.importorskip("googleapiclient")
     (tmp_path / "t.bib").write_text("")
     target = {
         "type": "google-doc",

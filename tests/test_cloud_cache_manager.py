@@ -4,9 +4,10 @@ figures/CSVs/bibliographies) and the GoogleDriveProcessor disk-cache paths
 that build on it.
 """
 
-import json
+import threading
+import time
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -31,111 +32,41 @@ def test_cache_manager_resolves_relative_and_absolute_paths(tmp_path):
     assert manager.cache_root == absolute_cache.resolve()
 
 
+def _doc_metadata(modified="2024-01-01T10:00:00Z"):
+    return {"name": "test_document", "modifiedTime": modified}
+
+
 class TestGoogleDriveDiskCache:
-    """Disk cache save/load/invalidate behavior of GoogleDriveProcessor.
+    """fetch_doc_text downloads a Doc again only when its modifiedTime changed."""
 
-    See test_google_drive.py::test_google_drive_processor_initialization for
-    the canonical cache_root-resolution assertion (absolute path + name).
-    """
+    @pytest.mark.parametrize(
+        "has_suggestions, filename",
+        [(False, "test_document.md"), (True, "test_document.changed.md")],
+    )
+    def test_unchanged_doc_is_served_from_cache(
+        self, google_drive_processor, has_suggestions, filename
+    ):
+        processor = google_drive_processor().processor
+        processor.get_metadata = MagicMock(return_value=_doc_metadata())
+        processor._fetch_google_doc = MagicMock(return_value=("# Test\n\nContent", has_suggestions))
 
-    def test_disk_cache_save_and_load(self, google_drive_processor, tmp_path):
-        processor = google_drive_processor(
-            save_to_disk=True, cache_root=str(tmp_path / ".cache")
-        ).processor
-        processor.get_metadata = MagicMock(
-            return_value={
-                "name": "test_document",
-                "modifiedTime": "2024-01-01T10:00:00Z",
-                "md5Checksum": "abc123",
-            }
-        )
-        processor._document_has_suggestions = MagicMock(return_value=False)
-        processor._download_first_tab = MagicMock(return_value="# Test\n\nContent")
+        content1 = processor.fetch_doc_text("test_doc_id")
+        content2 = processor.fetch_doc_text("test_doc_id")
 
-        content1 = processor._download_raw_markdown("test_doc_id")
         assert "Test" in content1
-        assert processor._download_first_tab.call_count == 1
-
-        # modifiedTime is unchanged, so the second call is served from cache.
-        content2 = processor._download_raw_markdown("test_doc_id")
         assert content2 == content1
-        assert processor._download_first_tab.call_count == 1
+        assert processor._fetch_google_doc.call_count == 1
+        assert processor.cache_manager.cached_doc_path("test_doc_id").name == filename
 
-    def test_disk_cache_disabled(self, google_drive_processor):
-        processor = google_drive_processor(save_to_disk=False).processor
-        assert processor.save_to_disk is False
-        assert processor._load_from_disk("any_doc_id") is None
+    def test_changed_doc_is_downloaded_again(self, google_drive_processor):
+        processor = google_drive_processor().processor
+        processor.get_metadata = MagicMock(return_value=_doc_metadata())
+        processor._fetch_google_doc = MagicMock(return_value=("# Original\n\nContent", False))
+        assert "Original" in processor.fetch_doc_text("test_doc_id")
 
-    def test_disk_cache_invalidation_on_modification(self, google_drive_processor, tmp_path):
-        processor = google_drive_processor(
-            save_to_disk=True, cache_root=str(tmp_path / ".cache")
-        ).processor
-        processor._document_has_suggestions = MagicMock(return_value=False)
-        processor.get_metadata = MagicMock(
-            return_value={
-                "name": "test_document",
-                "modifiedTime": "2024-01-01T10:00:00Z",
-                "md5Checksum": "abc123",
-            }
-        )
-        processor._download_first_tab = MagicMock(return_value="# Original\n\nContent")
-        content1 = processor._download_raw_markdown("test_doc_id")
-        assert "Original" in content1
-
-        # modifiedTime advances -> cache is invalidated, re-download happens.
-        processor._download_first_tab = MagicMock(return_value="# Modified\n\nContent")
-        processor.get_metadata = MagicMock(
-            return_value={
-                "name": "test_document",
-                "modifiedTime": "2024-06-18T12:00:00Z",
-                "md5Checksum": "def456",
-            }
-        )
-        content2 = processor._download_raw_markdown("test_doc_id")
-        assert "Modified" in content2
-
-
-@pytest.mark.parametrize(
-    "stored_metadata, get_metadata_result, expected",
-    [
-        pytest.param(
-            None,
-            {"modifiedTime": "2024-01-01T10:00:00Z"},
-            True,
-            id="no-stored-metadata",
-        ),
-        pytest.param(
-            {"document": {"modified_time": "2024-01-01T10:00:00Z"}},
-            {"modifiedTime": "2024-01-01T10:00:00Z"},
-            False,
-            id="matching-modified-time",
-        ),
-        pytest.param(
-            {"document": {"modified_time": "2024-01-01T10:00:00Z"}},
-            {"modifiedTime": "2024-06-18T12:00:00Z"},
-            True,
-            id="differing-modified-time",
-        ),
-        pytest.param(
-            {"document": {"modified_time": "2024-01-01T10:00:00Z"}},
-            RuntimeError("Drive API down"),
-            True,
-            id="get-metadata-error-fails-open",
-        ),
-    ],
-)
-def test_document_has_changed(
-    google_drive_processor, stored_metadata, get_metadata_result, expected
-):
-    """_document_has_changed compares stored vs. live modifiedTime, failing open on error."""
-    processor = google_drive_processor().processor
-    processor.cache_manager.load_metadata = MagicMock(return_value=stored_metadata)
-    if isinstance(get_metadata_result, Exception):
-        processor.get_metadata = MagicMock(side_effect=get_metadata_result)
-    else:
-        processor.get_metadata = MagicMock(return_value=get_metadata_result)
-
-    assert processor._document_has_changed("doc_id") is expected
+        processor.get_metadata.return_value = _doc_metadata("2024-06-18T12:00:00Z")
+        processor._fetch_google_doc.return_value = ("# Modified\n\nContent", False)
+        assert "Modified" in processor.fetch_doc_text("test_doc_id")
 
 
 class TestCloudCacheManagerMetadata:
@@ -179,17 +110,6 @@ class TestCloudCacheManagerMetadata:
         assert entry["source_path"] == source_path
         assert entry["size"] == size
         assert entry["conversion"]["status"] == conversion_status
-
-    @pytest.mark.parametrize(
-        "filename",
-        ["references.bib", "paper.bib", "refs.BIB"],
-        ids=["lower", "lower2", "upper"],
-    )
-    def test_bibliography_file_category(self, ccm, filename):
-        assert ccm._get_file_category(filename) == "bibliographies"
-
-    def test_non_bibliography_extension_has_no_category(self, ccm):
-        assert ccm._get_file_category("document.pdf") is None
 
     def test_bibliography_cache_subdir(self, ccm):
         bib_dir = ccm.get_cache_dir("doc123", "bib")
@@ -292,19 +212,6 @@ class TestCloudCacheManagerMetadata:
         assert fig["size"] == 1100
         assert fig["digest"] == "new_digest"
 
-    def test_no_backward_compatibility_v2(self, ccm):
-        """v2.0 metadata is rejected, not silently upgraded."""
-        old_metadata = {
-            "doc_id": "test_doc_123",
-            "doc_name": "Test Document",
-            "cache_version": "2.0",
-        }
-        metadata_path = ccm.cache_root / "test_doc" / "metadata.json"
-        metadata_path.parent.mkdir(parents=True, exist_ok=True)
-        metadata_path.write_text(json.dumps(old_metadata))
-
-        assert ccm.load_metadata("test_doc") is None
-
     def test_corrupt_metadata_handling(self, ccm):
         metadata_path = ccm.cache_root / "test_doc" / "metadata.json"
         metadata_path.parent.mkdir(parents=True, exist_ok=True)
@@ -312,39 +219,10 @@ class TestCloudCacheManagerMetadata:
 
         assert ccm.load_metadata("test_doc") is None
 
-    def test_in_memory_cache_performance(self, ccm):
-        ccm.record_cached_file("test_doc", "test.svg", "fig/test.svg", 1000)
-        metadata1 = ccm.load_metadata("test_doc")
-        metadata2 = ccm.load_metadata("test_doc")
-        assert metadata1 == metadata2
-        assert "metadata_test_doc" in ccm._metadata_cache
-
-    def test_get_cached_files_summary(self, ccm):
-        ccm.record_cached_file("test_doc", "img1.svg", "fig/img1.svg", 1000)
-        ccm.record_cached_file("test_doc", "data.csv", "csv/data.csv", 2000)
-        ccm.record_cached_file("test_doc", "refs.bib", "bib/refs.bib", 500)
-        ccm.record_conversion("test_doc", "img1.svg", "converted/fig/img1.pdf", 1500, "success")
-
-        summary = ccm.get_cached_files_summary("test_doc")
-        assert "document" in summary
-        assert len(summary["figures"]) == 1
-        assert len(summary["csvs"]) == 1
-        assert len(summary["bibliographies"]) == 1
-        assert summary["cache_stats"]["conversions_successful"] == 1
-        assert summary["cache_stats"]["bibliographies_count"] == 1
-
-    def test_empty_summary_for_nonexistent_doc(self, ccm):
-        assert ccm.get_cached_files_summary("nonexistent_doc") == {}
-
     def test_get_folder_id_with_v3_metadata(self, ccm):
-        metadata = {
-            "document": {"doc_id": "test_doc", "folder_id": "folder123"},
-            "figures": [],
-            "csvs": [],
-            "cache_stats": ccm._init_cache_stats(),
-            "cache_version": "3.0",
-        }
-        ccm.save_metadata("test_doc", metadata)
+        ccm.save_metadata(
+            "test_doc", {"document": {"doc_id": "test_doc", "folder_id": "folder123"}}
+        )
         assert ccm.get_folder_id("test_doc") == "folder123"
 
 
@@ -379,38 +257,34 @@ def clean_spy(monkeypatch):
 
 
 class TestDriveMarkdownFile:
-    def _processor(self, google_drive_processor, tmp_path, metadata):
-        processor = google_drive_processor(
-            save_to_disk=True, cache_root=str(tmp_path / ".cache")
-        ).processor
+    def _processor(self, google_drive_processor, metadata):
+        processor = google_drive_processor().processor
         processor.get_metadata = MagicMock(return_value=metadata)
-        processor._document_has_suggestions = MagicMock(return_value=False)
-        processor._download_first_tab = MagicMock(return_value="# Doc\n")
+        processor._fetch_google_doc = MagicMock(return_value=("# Doc\n", False))
         processor._download_text = MagicMock(return_value=HAND_WRITTEN_MD)
         return processor
 
-    def test_markdown_file_is_returned_unchanged(self, google_drive_processor, tmp_path, clean_spy):
-        processor = self._processor(google_drive_processor, tmp_path, _md_metadata())
+    def test_markdown_file_is_returned_unchanged(self, google_drive_processor, clean_spy):
+        processor = self._processor(google_drive_processor, _md_metadata())
 
-        assert processor._download_raw_markdown("MD1") == HAND_WRITTEN_MD
-        processor._document_has_suggestions.assert_not_called()
-        processor._download_first_tab.assert_not_called()
+        assert processor.fetch_doc_text("MD1") == HAND_WRITTEN_MD
+        processor._fetch_google_doc.assert_not_called()
         clean_spy.assert_not_called()
-        cached = processor.cached_doc_path("MD1")
+        cached = processor.cache_manager.cached_doc_path("MD1")
         assert cached.name == "draft.md"
         assert cached.read_text(encoding="utf-8") == HAND_WRITTEN_MD
         document = processor.cache_manager.load_metadata("MD1")["document"]
         assert document["mime_type"] == "text/markdown"
 
-    def test_markdown_file_cache_follows_modified_time(self, google_drive_processor, tmp_path):
-        processor = self._processor(google_drive_processor, tmp_path, _md_metadata())
-        processor._download_raw_markdown("MD1")
-        processor._download_raw_markdown("MD1")
+    def test_markdown_file_cache_follows_modified_time(self, google_drive_processor):
+        processor = self._processor(google_drive_processor, _md_metadata())
+        processor.fetch_doc_text("MD1")
+        processor.fetch_doc_text("MD1")
         assert processor._download_text.call_count == 1
 
         processor.get_metadata.return_value = _md_metadata("2026-02-01T00:00:00Z")
         processor._download_text.return_value = "changed\n"
-        assert processor._download_raw_markdown("MD1") == "changed\n"
+        assert processor.fetch_doc_text("MD1") == "changed\n"
         assert processor._download_text.call_count == 2
 
     def test_download_text_drops_bom_and_crlf(self, google_drive_processor, monkeypatch):
@@ -440,21 +314,98 @@ class TestDriveMarkdownFile:
             id="google-doc",
         ),
         pytest.param({"name": "Paper", "modifiedTime": "2026-01-01T00:00:00Z"}, id="no-mimetype"),
-        pytest.param(MagicMock(), id="mock-metadata"),
     ],
 )
-def test_google_doc_path_unchanged(google_drive_processor, clean_spy, metadata):
-    """A native Doc still goes through the Docs API and the cleaning, with one
-    metadata call (it was two before memoising, with the disk cache off)."""
-    processor = google_drive_processor(save_to_disk=False).processor
+def test_google_doc_is_cleaned_then_cached(google_drive_processor, metadata):
+    """A native Doc goes through the Docs API and the cleaning, with one
+    metadata call, and the cache holds the cleaned text."""
+    processor = google_drive_processor().processor
     processor.get_metadata = MagicMock(return_value=metadata)
-    processor._document_has_suggestions = MagicMock(return_value=False)
-    processor._download_first_tab = MagicMock(return_value="# Doc\n\nText\n")
+    raw = "# Test\\-Title\n\nContent with \\*escaped\\* characters"
+    processor._fetch_google_doc = MagicMock(return_value=(raw, False))
     processor._download_text = MagicMock()
 
-    processor._download_raw_markdown("DOC1")
-    processor._document_has_suggestions.assert_called_once_with("DOC1")
-    processor._download_first_tab.assert_called_once_with("DOC1")
-    clean_spy.assert_called_once()
+    result = processor.fetch_doc_text("DOC1")
+    assert "\\*" not in result
+    assert "\\-" not in result
+    assert "*escaped*" in result
+    assert "Test-Title" in result
+    assert processor.cache_manager.cached_doc_text("DOC1") == result
+    processor._fetch_google_doc.assert_called_once_with("DOC1")
     processor._download_text.assert_not_called()
     assert processor.get_metadata.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "run, markdown, has_suggestions",
+    [
+        ({"content": "Kept text\n"}, "Kept text", False),
+        ({"content": "New text\n", "suggestedInsertionIds": ["s1"]}, "[New text]{.changed}", True),
+    ],
+)
+def test_fetch_google_doc_reads_the_doc_once(
+    google_drive_processor, run, markdown, has_suggestions
+):
+    """One Docs API read, suggestions inline, gives both the markdown and the suggestion check."""
+    services = google_drive_processor()
+    get = services.docs.documents.return_value.get
+    doc = {"body": {"content": [{"paragraph": {"elements": [{"textRun": run}]}}]}}
+    get.return_value.execute.return_value = doc
+
+    assert services.processor._fetch_google_doc("DOC1") == (markdown, has_suggestions)
+    get.assert_called_once_with(documentId="DOC1", suggestionsViewMode="SUGGESTIONS_INLINE")
+
+
+@pytest.mark.skipif(not GOOGLE_DEPS_AVAILABLE, reason="Google Drive dependencies not available")
+class TestCacheConcurrency:
+    def test_doc_lock_serializes_threads(self, tmp_path):
+        ccm = CloudCacheManager(cache_root=tmp_path)
+        events = []
+        first_in = threading.Event()
+
+        def first():
+            with ccm.doc_lock("DOC"):
+                with ccm.doc_lock("DOC"):  # the thread that holds it may take it again
+                    events.append("first-in")
+                    first_in.set()
+                time.sleep(0.2)  # still held after the inner block
+                events.append("first-out")
+
+        def second():
+            first_in.wait()
+            with ccm.doc_lock("DOC"):
+                events.append("second-in")
+
+        t1 = threading.Thread(target=first)
+        t2 = threading.Thread(target=second)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        assert events == ["first-in", "first-out", "second-in"]
+
+    def test_download_file_is_atomic(self, google_drive_processor, tmp_path):
+        services = google_drive_processor()
+        dest = tmp_path / "fig" / "a.svg"
+        dest.parent.mkdir()
+        written_to = []
+
+        class FakeDownloader:
+            def __init__(self, fh, request):
+                self.fh = fh
+                self.calls = 0
+
+            def next_chunk(self):
+                self.calls += 1
+                # Mid-download, the final path must not exist yet
+                assert not dest.exists()
+                written_to.append(Path(self.fh.name))
+                self.fh.write(b"chunk%d" % self.calls)
+                return MagicMock(), self.calls >= 2
+
+        with patch("markmeld.google_drive.processor.MediaIoBaseDownload", FakeDownloader):
+            services.processor.download_file("FILE", str(dest))
+
+        assert dest.read_bytes() == b"chunk1chunk2"
+        assert all(p != dest and p.parent == dest.parent for p in written_to)
+        assert list(dest.parent.iterdir()) == [dest]

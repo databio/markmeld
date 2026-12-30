@@ -5,9 +5,13 @@ This tests the logic in Target.__init__() that generates default pandoc commands
 when no explicit 'command' field is provided in the target configuration.
 """
 
+import shutil
+import subprocess
+
 import pytest
 
 from markmeld.melder import Target
+from markmeld.resource_manager import get_filter_path
 
 
 def make_target(target_name="test", **target_kwargs):
@@ -173,3 +177,17 @@ class TestSpecialVariables:
         target = make_target(output_file=f"out/test-{{{var_name}}}.pdf", data={})
         assert var_name in target.meta
         assert target.meta[var_name]
+
+
+@pytest.mark.skipif(shutil.which("pandoc") is None, reason="needs pandoc")
+def test_unicode_symbols_filter_mathifies_operators_for_latex_only():
+    """The always-on filter turns pasted operators into LaTeX math, leaves code
+    alone, and leaves every non-LaTeX output untouched."""
+    lua = get_filter_path("unicode-symbols")
+
+    def run(to):
+        cmd = ["pandoc", "-t", to, "--lua-filter", lua]
+        return subprocess.run(cmd, input="a ≤ b × c, `≤`", capture_output=True, text=True).stdout
+
+    assert run("latex").strip() == r"a \ensuremath{\le} b \ensuremath{\times} c, \texttt{≤}"
+    assert "a ≤ b × c, <code>≤</code>" in run("html")

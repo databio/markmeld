@@ -40,6 +40,6 @@ PROJECT_CACHE_SUBDIR = "_project"
 REMOTE_CACHE_SUBDIR = "_remote"
 
 # Target key naming where the `bibliography` file comes from. markmeld acts only on
-# BIB_SOURCE_GDRIVE; other values (e.g. sciquill's "lumenoia") are ignored.
+# BIB_SOURCE_GDRIVE; other values are ignored.
 BIB_SOURCE_KEY = "bib_source"
 BIB_SOURCE_GDRIVE = "gdrive"

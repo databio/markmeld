@@ -124,8 +124,8 @@ Access them directly in your template: `{{ author }}`, `{{ year }}`.
 
 In addition to the variables you define in your `data` section, you'll automatically have access to some markmeld-produced variables:
 
-- `{{ _today }}`: Today's date in standard form (YYYY-MM-DD).
-- `{{ _now }}`: Current time in seconds since UNIX epoch.
+- `{{ today }}`: Today's date in standard form (YYYY-MM-DD).
+- `{{ now }}`: The start of today in seconds since the UNIX epoch.
 - `{{ target_name }}`: The name of the current target being built.
 - `{{ _global_frontmatter }}`: Integrated frontmatter across all provided `.md` files. (Details below)
 - `{{ _local_frontmatter }}`: Frontmatter from individual markdown files, keyed by file key.
@@ -162,7 +162,7 @@ targets:
     frontmatter:
       csl: "nature.csl"
     frontmatter_overrides:
-      lab: "Sheffield Lab"  # always wins, even if document sets lab:
+      lab: "Example Lab"  # always wins, even if document sets lab:
     data:
       md_files:
         content: manuscript.md

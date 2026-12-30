@@ -30,7 +30,7 @@ print(result.melded_output)
 
 ## Direct content input (no files needed)
 
-Starting with version 0.5.0, markmeld supports providing content directly without creating files on disk. This is achieved through two new configuration keys: `md_content` and `yaml_content`.
+markmeld can take content directly, without files on disk, through two data keys: `md_content` and `yaml_content`.
 
 ### Example: Markdown content from strings
 
@@ -44,22 +44,17 @@ config = {
     "targets": {
         "letter": {
             "_workpath": "/tmp",  # Required working directory
-            "_defpath": "/tmp",   # Required definition path
+            "_defpath": "/tmp",  # Required definition path
             "data": {
                 "md_content": {
                     "body": "Dear {{name}},\n\nThank you for your purchase of {{product}}.\n\nBest regards,\nThe Team"
                 },
-                "yaml_content": {
-                    "customer": {
-                        "name": "John Doe",
-                        "product": "Premium Widget"
-                    }
-                }
+                "yaml_content": {"customer": {"name": "John Doe", "product": "Premium Widget"}},
             },
             "jinja_template": "letter_template.jinja",
-            "command": None  # Just render, don't execute
+            "command": None,  # Just render, don't execute
         }
-    }
+    },
 }
 
 # Create melder and build
@@ -89,22 +84,22 @@ config = {
                             "title": "Amazing Post",
                             "author": "Jane Smith",
                             "date": "2024-01-15",
-                            "tags": ["python", "documentation"]
-                        }
+                            "tags": ["python", "documentation"],
+                        },
                     }
                 }
             },
             "jinja_template": "blog_template.jinja",
-            "command": None
+            "command": None,
         }
-    }
+    },
 }
 
 mm = MarkdownMelder(config)
 result = mm.build_target("blog_post", print_only=True)
 
 # Frontmatter is available in _global_frontmatter
-print(result.melded_input['_global_frontmatter']['dict']['title'])  # "Amazing Post"
+print(result.melded_input["_global_frontmatter"]["dict"]["title"])  # "Amazing Post"
 ```
 
 ### Example: Using python-frontmatter objects
@@ -117,11 +112,7 @@ from markmeld import MarkdownMelder
 
 # Create a frontmatter Post object
 post = frontmatter.Post("# Document Title\n\nDocument content here.")
-post.metadata = {
-    "author": "John Doe",
-    "version": "1.0",
-    "date": "2024-01-01"
-}
+post.metadata = {"author": "John Doe", "version": "1.0", "date": "2024-01-01"}
 
 config = {
     "_cfg_file_path": "/tmp/temp.yaml",
@@ -135,9 +126,9 @@ config = {
                 }
             },
             "jinja_template": "doc_template.jinja",
-            "command": None
+            "command": None,
         }
-    }
+    },
 }
 
 mm = MarkdownMelder(config)
@@ -152,9 +143,10 @@ You can build configurations programmatically for dynamic document generation:
 from markmeld import MarkdownMelder
 import json
 
+
 def generate_report(data_dict, template_path):
     """Generate a report from a data dictionary"""
-    
+
     config = {
         "_cfg_file_path": "dynamic_config.yaml",
         "targets": {
@@ -162,30 +154,26 @@ def generate_report(data_dict, template_path):
                 "_workpath": ".",
                 "_defpath": ".",
                 "data": {
-                    "yaml_content": {
-                        "report_data": data_dict
-                    },
+                    "yaml_content": {"report_data": data_dict},
                     "md_content": {
                         "summary": f"# Report for {data_dict.get('client_name', 'Unknown')}\n\nGenerated on {data_dict.get('date', 'today')}"
-                    }
+                    },
                 },
                 "jinja_template": template_path,
-                "command": "pandoc --output report.pdf"
+                "command": "pandoc --output report.pdf",
             }
-        }
+        },
     }
-    
+
     mm = MarkdownMelder(config)
     return mm.build_target("report")
+
 
 # Use the function
 report_data = {
     "client_name": "Acme Corp",
     "date": "2024-01-15",
-    "metrics": {
-        "revenue": 1000000,
-        "growth": "15%"
-    }
+    "metrics": {"revenue": 1000000, "growth": "15%"},
 }
 
 result = generate_report(report_data, "templates/report.jinja")
@@ -204,28 +192,21 @@ config = {
             "_defpath": ".",
             "data": {
                 # From files
-                "md_files": {
-                    "header": "templates/header.md",
-                    "footer": "templates/footer.md"
-                },
-                "yaml_files": {
-                    "config": "config/settings.yaml"
-                },
+                "md_files": {"header": "templates/header.md", "footer": "templates/footer.md"},
+                "yaml_files": {"config": "config/settings.yaml"},
                 # From memory
-                "md_content": {
-                    "dynamic_section": generated_markdown_content
-                },
+                "md_content": {"dynamic_section": generated_markdown_content},
                 "yaml_content": {
                     "runtime_data": {
                         "timestamp": datetime.now().isoformat(),
-                        "user": os.getenv("USER")
+                        "user": os.getenv("USER"),
                     }
-                }
+                },
             },
             "jinja_template": "combined_template.jinja",
-            "command": None
+            "command": None,
         }
-    }
+    },
 }
 ```
 
@@ -260,27 +241,24 @@ config = {
         "mail_merge": {
             "_workpath": ".",
             "_defpath": ".",
-            "loop": {
-                "loop_data": "recipients",
-                "assign_to": "recipient"
-            },
+            "loop": {"loop_data": "recipients", "assign_to": "recipient"},
             "data": {
                 "yaml_content": {
                     "recipients": [
                         {"name": "Alice", "email": "alice@example.com"},
                         {"name": "Bob", "email": "bob@example.com"},
-                        {"name": "Charlie", "email": "charlie@example.com"}
+                        {"name": "Charlie", "email": "charlie@example.com"},
                     ]
                 },
                 "md_content": {
                     "template": "Dear {{recipient.name}},\n\nYour email is {{recipient.email}}."
-                }
+                },
             },
             "jinja_template": "email.jinja",
             "output_file": "emails/{{recipient.name}}.txt",
-            "command": None
+            "command": None,
         }
-    }
+    },
 }
 
 mm = MarkdownMelder(config)
@@ -290,3 +268,30 @@ results = mm.build_target("mail_merge", print_only=True)
 for idx, result in results.items():
     print(f"Email {idx}: {result.melded_output}")
 ```
+
+## Build without network access
+
+A build can read things from outside: Google Docs and their figures, a [Drive bibliography](bibliography.md), an [Authormark](authormark.md) record, and URLs in `md_files` or `jinja_template`. To build such a target with no network and no credentials, fetch first, then build offline:
+
+```python
+from markmeld import MarkdownMelder, load_config_file
+
+cfg = load_config_file("_markmeld.yaml")
+
+# Online: save everything the target reads from outside into the cache
+for line in MarkdownMelder(cfg).fetch_target("manuscript"):
+    print(line)
+
+# Offline: build from the cache only
+result = MarkdownMelder(cfg, offline=True).build_target("manuscript")
+```
+
+`fetch_target(target_name, force_refresh=False)` also fetches for the target's `prebuild` and `postbuild` targets, and the Google Docs of the other targets in its [citation group](citation_groups.md). It only downloads; it converts nothing. It returns one line per thing fetched. It raises an error, usually `markmeld.exceptions.FetchError`, when a source cannot be fetched.
+
+An offline melder never uses the network. If something it needs was never fetched, `build_target` returns `None` and the log names what is missing. Figures are converted during the offline build, so that machine still needs Inkscape and the `tables` extra for SVG and table figures.
+
+Both steps use the same cache folder: `.cache` in the current folder, unless you set another one with `cfg["_cache_root"]`.
+
+### Limit which URLs a config can read
+
+A server that builds other people's configs should not let a config read any URL it names, such as an address on the server's own network. Pass `MarkdownMelder(cfg, url_guard=check)`, where `check(url)` raises an error to refuse a URL. markmeld calls it before every URL it requests, including each redirect and the Authormark base URL, and raises `FetchError` for a refused URL; without a guard it reads any `http` or `https` URL, and never any other kind.

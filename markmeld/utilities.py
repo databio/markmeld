@@ -16,15 +16,59 @@ from collections.abc import Mapping
 from pathlib import Path
 from string import Template as StringTemplate
 from typing import Any, Callable
+from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
 
+import requests
 import yaml
 from ubiquerg import expandpath
 
 from .const import FILE_OPENER_MAP
-from .glob_factory import glob_factory
+from .exceptions import FetchError
 
 _LOGGER = logging.getLogger(__name__)
+
+MAX_REDIRECTS = 5
+
+
+def check_url(url: str, url_guard: Callable[[str], None] | None = None) -> None:
+    """Refuse a URL that is not http or https, or that ``url_guard`` refuses (by raising).
+
+    Raises:
+        FetchError: The URL is refused.
+    """
+    if urlsplit(url).scheme.lower() not in ("http", "https"):
+        raise FetchError(f"Refused URL {url}: only http and https URLs can be read")
+    if url_guard is not None:
+        try:
+            url_guard(url)
+        except Exception as e:
+            raise FetchError(f"Refused URL {url}: {e}") from e
+
+
+def read_url(url: str, url_guard: Callable[[str], None] | None = None, timeout: float = 60) -> str:
+    """GET a URL and return its text. Every URL markmeld reads goes through here.
+
+    Redirects are followed by hand, at most ``MAX_REDIRECTS``, and every hop
+    goes through :func:`check_url` before it is requested.
+
+    Raises:
+        FetchError: The URL or a redirect was refused, the request failed,
+            there were too many redirects, or the answer was not HTTP 200.
+    """
+    for _ in range(MAX_REDIRECTS + 1):
+        check_url(url, url_guard)
+        try:
+            response = requests.get(url, timeout=timeout, allow_redirects=False)
+        except requests.RequestException as e:
+            raise FetchError(f"{url}: {e}") from e
+        if response.status_code in (301, 302, 303, 307, 308) and "location" in response.headers:
+            url = urljoin(url, response.headers["location"])
+            continue
+        if response.status_code != 200:
+            raise FetchError(f"{url}: HTTP {response.status_code}")
+        return response.text
+    raise FetchError(f"{url}: more than {MAX_REDIRECTS} redirects")
 
 
 def atomic_replace_target(path: str | Path) -> Path:
@@ -440,6 +484,62 @@ def deep_update(
 # ====================
 # Target Factory Loading
 # ====================
+
+
+def glob_factory(vars: dict[str, Any], cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Generate build targets from a glob pattern.
+
+    Creates multiple targets from files matching a glob pattern. Each matched
+    file becomes a separate build target with its own output file.
+
+    Args:
+        vars: Variables dictionary containing:
+            - path: Glob pattern to match files.
+            - name_levels: Optional number of directory levels to include in target name.
+            - inherit_from: Optional target to inherit settings from.
+            - glob_variables: Optional additional variables to add to each target.
+        cfg: Configuration dictionary containing '_cfg_file_path' for path resolution.
+
+    Returns:
+        Dictionary mapping target names to target configurations.
+    """
+    path = make_abspath(vars["path"], cfg["_cfg_file_path"])
+    name_levels = vars.get("name_levels", 0)
+    globs = glob.glob(path)
+    _LOGGER.debug(f"Globs: {globs}")
+    _LOGGER.debug(f"Path: {path}")
+
+    targets: dict[str, dict[str, Any]] = {}
+    for glob_path in globs:
+        # Extract target name from path
+        split_path = glob_path.split("/")
+        file_name = os.path.splitext(split_path[-1])[0]
+        tgt_array = [file_name]
+        for lvl in range(1, int(name_levels)):
+            tgt_array.insert(0, split_path[-(lvl + 1)])
+
+        tgt = "/".join(tgt_array)
+        output_file = f"{tgt}.pdf"
+        _LOGGER.debug(f"Found target: {tgt}")
+        targets[tgt] = {
+            "output_file": output_file,
+            "data": {
+                "md_files": {
+                    "content": glob_path,
+                }
+            },
+        }
+
+        # Carry over inherit from variables
+        variables_to_carry_over = ["inherit_from"]
+        for v in variables_to_carry_over:
+            if v in vars:
+                targets[tgt][v] = vars[v]
+
+        if "glob_variables" in vars:
+            targets[tgt].update(vars["glob_variables"])
+
+    return targets
 
 
 def load_target_factories() -> dict[str, Callable]:

@@ -4,6 +4,9 @@ import textwrap
 
 import pytest
 
+pytest.importorskip("pandas")
+pytest.importorskip("weasyprint")
+
 from markmeld.cli import csv2pdf_main
 
 

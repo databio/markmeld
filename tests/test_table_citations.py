@@ -6,8 +6,9 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
-import pandas as pd
 import pytest
+
+pd = pytest.importorskip("pandas")
 
 from markmeld import MarkdownMelder
 from markmeld.table_citations import (

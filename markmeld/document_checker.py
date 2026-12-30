@@ -95,7 +95,7 @@ class DocumentChecker:
     - Figure reference extraction and parsing
     - Figure and panel order validation
     - Prefix consistency checking
-    - Report generation
+    - A text report of the issues
     """
 
     def parse_figure_reference(self, ref_text: str) -> tuple[str, str] | None:
@@ -918,9 +918,7 @@ class DocumentChecker:
 
         return warnings
 
-    def check(
-        self, markdown_content: str
-    ) -> tuple[list[FigureReference], list[ValidationIssue]]:
+    def check(self, markdown_content: str) -> tuple[list[FigureReference], list[ValidationIssue]]:
         """Every figure reference, and every issue found, as structured records.
 
         Runs validate_figure_order, validate_panel_order, detect_figure_warnings
@@ -954,166 +952,21 @@ class DocumentChecker:
         return references, issues
 
     def generate_figure_analysis_report(self, markdown_content: str) -> str:
-        """Generate a comprehensive figure reference analysis report.
+        """A text report of the figure reference issues, grouped by type.
 
-        Extracts all figure references and validates figure order, panel order,
-        and prefix consistency.
-
-        Args:
-            markdown_content: The markdown content to analyze.
-
-        Returns:
-            Formatted report string, or empty string if no references found.
+        Built from :meth:`check`. Empty when there are no issues.
         """
-        # Extract references
-        references = self.extract_figure_references(markdown_content)
-
-        if not references:
+        _, issues = self.check(markdown_content)
+        if not issues:
             return ""
-
-        # Validate figure order
-        figure_violations = self.validate_figure_order(references, markdown_content)
-
-        # Validate panel order
-        panel_violations = self.validate_panel_order(references)
-
-        # Detect warnings
-        warnings = self.detect_figure_warnings(references)
-
-        # Check for prefix consistency
-        prefix_warnings = self.check_prefix_consistency(references)
-
-        # Build report
-        report_lines = []
-
-        # Summary
-        report_lines.append("")
-        report_lines.append("=" * 70)
-        report_lines.append("FIGURE REFERENCE ANALYSIS")
-        report_lines.append("=" * 70)
-        report_lines.append("")
-        report_lines.append(f"Total figure references found: {len(references)}")
-
-        # Count unique figures (including all panels)
-        unique_figures = set()
-        unique_figure_bases = set()  # Just the figure numbers without panels
-        for ref in references:
-            _, fig_num, panels, _, _ = ref[:5]
-            if "\\ref{" not in str(fig_num):
-                # Add the full figure+panel combination
-                if panels:
-                    unique_figures.add(f"{fig_num}{panels}")
-                else:
-                    unique_figures.add(fig_num)
-                # Also track just the base figure number
-                unique_figure_bases.add(fig_num)
-
-        report_lines.append(f"Unique figures referenced: {len(unique_figure_bases)}")
-        report_lines.append("")
-
-        # List first occurrences - SORTED BY LINE NUMBER
-        first_occurrences = {}
-        for ref in references:
-            ref_text, fig_num, panels, line_num, context = ref[:5]
-            # Create a unique key for each figure+panel combination
-            if panels:
-                key = f"{fig_num}_{panels}"
-                display_text = f"Fig. {fig_num}{panels}"  # Normalized display
-            else:
-                key = fig_num
-                display_text = f"Fig. {fig_num}"  # Normalized display
-
-            if key not in first_occurrences:
-                first_occurrences[key] = {
-                    "line": line_num,
-                    "text": display_text,  # Use normalized text for cleaner display
-                    "panels": panels,
-                    "fig_num": fig_num,
-                    "original_text": ref_text,  # Keep original for reference
-                }
-
-        if first_occurrences:
-            report_lines.append("First occurrence of each figure (ordered by appearance):")
-            # Sort by line number (order of appearance)
-            for key in sorted(first_occurrences.keys(), key=lambda x: first_occurrences[x]["line"]):
-                info = first_occurrences[key]
-                # No need for panel_info since it's in the normalized text
-                report_lines.append(f"  Line {info['line']:4d}: {info['text']}")
-            report_lines.append("")
-
-        # Report figure order violations (separate numeric and label-based)
-        numeric_violations = [
-            v for v in figure_violations if v["type"] in ["out_of_order", "missing_figure"]
-        ]
-        label_violations = [
-            v
-            for v in figure_violations
-            if v["type"]
-            in ["label_out_of_order", "missing_supplemental_label", "mixed_reference_style"]
-        ]
-
-        if numeric_violations:
-            report_lines.append("NUMERIC FIGURE ORDER VIOLATIONS:")
-            report_lines.append("")
-            for violation in numeric_violations:
-                report_lines.append(f"  - {violation['message']}")
-                if "line" in violation and violation["line"] > 0:
-                    report_lines.append(
-                        f"    Line {violation['line']}: {violation.get('context', '')}"
-                    )
-                report_lines.append("")
-
-        if label_violations:
-            report_lines.append("LABEL-BASED FIGURE ORDER VIOLATIONS:")
-            report_lines.append("")
-            for violation in label_violations:
-                report_lines.append(f"  - {violation['message']}")
-                if "line" in violation and violation["line"] > 0:
-                    report_lines.append(
-                        f"    Line {violation['line']}: {violation.get('context', '')}"
-                    )
-                report_lines.append("")
-
-        # Report panel order violations
-        if panel_violations:
-            report_lines.append("PANEL ORDER VIOLATIONS:")
-            report_lines.append("")
-            for violation in panel_violations:
-                report_lines.append(f"  - {violation['message']}")
-                if violation["line"] > 0:  # Some violations may not have a specific line
-                    report_lines.append(f"    Line {violation['line']}: {violation['context']}")
-                report_lines.append("")
-
-        # Report prefix consistency warnings
-        if prefix_warnings:
-            report_lines.append("FIGURE PREFIX INCONSISTENCIES:")
-            report_lines.append("")
-            for warning in prefix_warnings:
-                report_lines.append(f"  - {warning['message']}")
-                if warning["line"] > 0:
-                    report_lines.append(f"    Line {warning['line']}: {warning['context']}")
-                report_lines.append("")
-
-        # Report other warnings
-        if warnings:
-            report_lines.append("FIGURE REFERENCE WARNINGS:")
-            report_lines.append("")
-            for warning in warnings:
-                report_lines.append(f"  - {warning['message']}")
-                report_lines.append(f"    Line {warning['line']}: {warning['context']}")
-                report_lines.append("")
-
-        if (
-            not numeric_violations
-            and not label_violations
-            and not panel_violations
-            and not warnings
-            and not prefix_warnings
-        ):
-            report_lines.append("All figure references appear to be in order!")
-            report_lines.append("")
-
-        report_lines.append("=" * 70)
-        report_lines.append("")
-
-        return "\n".join(report_lines)
+        by_type: dict[str, list[ValidationIssue]] = {}
+        for issue in issues:
+            by_type.setdefault(issue.type, []).append(issue)
+        lines = [f"FIGURE REFERENCE ISSUES ({len(issues)}):"]
+        for issue_type, group in by_type.items():
+            lines.append(f"{issue_type.replace('_', ' ')}:")
+            for issue in group:
+                lines.append(f"  - {issue.message}")
+                if issue.line:
+                    lines.append(f"    Line {issue.line}: {issue.context}")
+        return "\n".join(lines)

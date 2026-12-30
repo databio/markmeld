@@ -1,5 +1,5 @@
 version: 2
-output_file: "{_today}_output.pdf"
+output_file: "{today}_output.pdf"
 data:
   md_files:
     md_key_1: some_text.md

@@ -3,7 +3,7 @@ targets:
   default:
     jinja_template: templates/jinja_template_v2.jinja
     recursive_render: false
-    output_file: "{_today}_demo_output.txt"
+    output_file: "{today}_demo_output.txt"
     command: |
       cat > {output_file}
     data:

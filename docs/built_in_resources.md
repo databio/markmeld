@@ -11,7 +11,7 @@ You can reference built-in resources in your `_markmeld.yaml` file using bracket
 ```yaml
 targets:
   my_document:
-    jinja_template: {mm-template-manuscript}
+    jinja_template: "{mm-template-manuscript}"
     output_file: output.pdf
     command: |
       pandoc \
@@ -30,9 +30,9 @@ You can also define these as variables in a base target and import them (see [im
 targets:
   base_config:
     abstract: true
-    figczar: {mm-filter-figczar}
-    multirefs: {mm-filter-multi-refs}
-    csl_nature: {mm-csl-nature}
+    figczar: "{mm-filter-figczar}"
+    multirefs: "{mm-filter-multi-refs}"
+    csl_nature: "{mm-csl-nature}"
 
   my_target:
     inherit_from: base_config
@@ -94,12 +94,15 @@ Built-in pandoc filters that enhance document processing:
 
 | Variable | Description |
 |----------|-------------|
-| `{mm-filter-figczar}` | Figure handling filter (wrapping, multi-column figures, labels) |
-| `{mm-filter-change-marker}` | Highlight changes in documents |
-| `{mm-filter-multi-refs}` | Support for multiple reference lists |
-| `{mm-filter-supplemental-labels}` | Handle supplemental figure/table labels |
+| `{mm-filter-change-marker}` | Highlights text marked as changed (see [marking changes](change_marker.md)) |
+| `{mm-filter-consistent-citations}` | Gives citations the same numbers across several documents. markmeld adds it to targets in a [citation group](citation_groups.md) |
+| `{mm-filter-figczar}` | Figures in LaTeX output: labels, wrapped and full-width figures (see [figures](figczar.md)) |
+| `{mm-filter-multi-refs}` | Several reference lists in one document (see [multiple reference lists](multi_refs.md)) |
+| `{mm-filter-supplement}` | Starts the supplement in LaTeX output: a new page, one column, and figures and tables numbered S1, S2. Turn it on with a `::: supplement` div, or with `auto_supplement: true` in the metadata (it then starts at the first heading that begins with "Supplement") |
+| `{mm-filter-supplemental-labels}` | Unfinished. Meant to hide labeled figures but keep their LaTeX labels |
+| `{mm-filter-unicode-symbols}` | Turns pasted math symbols, such as ≤ and ×, into LaTeX math so pdflatex can print them. markmeld adds it to its default pandoc command |
 
-Use these with pandoc's `--lua-filter` option in your `command` attribute. See [figures](figczar.md), [marking changes](change_marker.md) and [multiple reference lists](multi_refs.md) for how to use them.
+Use these with pandoc's `--lua-filter` option in your `command` attribute, or list them in the target's `lua_filters` key. `mm -f` lists the bundled filters, and `mm -f <name>` prints the path to one.
 
 ### CSL Citation Styles
 

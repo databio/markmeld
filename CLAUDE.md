@@ -12,15 +12,15 @@ Markmeld provides the core functionality around building PDF and other outputs f
 
 ### Development
 ```bash
-# Run tests
+# Run tests (see Testing below for setup)
 pytest
 
 # Run specific test
 pytest tests/test_markmeld.py::test_name
 
-# Lint and format with ruff (used in CI)
-ruff check .
-ruff format .
+# Lint and format with the ruff version pinned in pyproject.toml (used in CI)
+uvx ruff@0.17.8 check .
+uvx ruff@0.17.8 format .
 
 # Build demo documents
 cd demo
@@ -29,22 +29,37 @@ mm default
 
 ## Architecture
 
-### Core Components
+### Modules
 
-**MarkdownMelder** (`markmeld/melder.py`): Main class that orchestrates the melding process
-- `build_target()`: Builds a single target with optional loops and side targets
-- `process_data()`: Extracts and processes data from YAML/markdown sources
-- Handles template rendering, variable substitution, and output generation
+`markmeld/`:
+- `__init__.py`: public API (`MarkdownMelder`, `load_config_file`, `load_config_wrapper`, `DocumentChecker`) and `__version__`.
+- `cli.py`: the `mm` command and the `mm csv2pdf` subcommand.
+- `melder.py`: `Target` (one target's merged config and its default pandoc command) and `MarkdownMelder` (builds targets: prebuild/postbuild, loops, postprocess, Google Doc and authormark preprocessing, bibliography, citation groups, `fetch_target` and offline builds, template rendering).
+- `inputs.py`: reads a target's `data` sources (md/yaml files and globs, URLs, `md_content`, `yaml_content`) into template variables; `extract_title` and `extract_sections`.
+- `utilities.py`: config loading (imports, target factories, the glob factory), variable substitution, running commands.
+- `const.py`: shared constants, mostly config key names.
+- `exceptions.py`: `TargetError`, `ConfigError`, `FetchError`, `OfflineError`, `BibliographyFetchError`.
+- `authormark.py`: the `authormark:` key (fetch and apply the author block).
+- `figure_conversion.py`: SVG to PDF (inkscape) and CSV to PDF tables (weasyprint), for local figures and `mm csv2pdf`.
+- `table_citations.py`: `@key` citations inside CSV and Google Sheet tables.
+- `document_checker.py`: `DocumentChecker`, which checks figure references; its report is logged on every build.
+- `resource_manager.py`: finds the bundled filters, templates and CSL files (`{mm-filter-*}`, `{mm-template-*}`, `{mm-csl-*}`).
+- `metadata_blocks.py`: finds pandoc metadata blocks anywhere in a document (`find_bibliography`). Used by sciquill; markmeld itself does not call it.
 
-**CLI** (`markmeld/cli.py`): Command-line interface using argparse
-- Entry point: `mm` command
-- Handles config loading, target selection, and various output modes
+`markmeld/google_drive/` (needs the `google` extra):
+- `processor.py`: `GoogleDriveProcessor`, every Drive and Docs API call: fetches Docs, their figures and Sheets, and the Drive bibliography.
+- `cache_manager.py`: `CloudCacheManager`, the on-disk cache under `.cache/`.
+- `doc_to_markdown.py`: turns a Google Doc (Docs API JSON) into markdown, with suggestions marked.
+- `markdown_clean.py`: cleans up the markdown from a Google Doc.
+- `figures.py`: `FigureConverter`, converts a fetched Doc's figures from the cache, with no Drive calls.
+
+Data folders shipped in the package: `filters/` (Lua filters), `templates/` (Jinja templates), `csl/` (citation styles), `autocomplete/` (bash completion).
 
 **Data Processing Flow**:
-1. Load configuration from `_markmeld.yaml`
-2. Process data sources (YAML files, markdown files, globs)
-3. Extract frontmatter and merge content
-4. Apply Jinja2 template with custom filters
+1. Load configuration from `_markmeld.yaml` (`utilities.py`)
+2. Preprocess Google Doc and authormark targets (`melder.py`)
+3. Read data sources and merge frontmatter (`inputs.py`)
+4. Apply Jinja2 template with custom filters (`melder.py`)
 5. Output to file or pipe to pandoc
 
 ### Configuration Structure
@@ -74,29 +89,7 @@ Markmeld uses `_markmeld.yaml` files with this structure:
 - Remote templates via URLs
 - Glob patterns for batch processing
 
-**Section extraction (`extract_sections`)**: A target can lift a body
-`# Abstract` (or `## Abstract`) section into the `abstract` variable and strip
-it from the body, so it flows into templates like a frontmatter `abstract:`
-would. This is **opt-in**: with no `extract_sections` key, nothing is lifted.
-(It used to be on by default, which emptied grant abstract files whose whole
-body is the abstract, because the NIH template never prints `abstract`.)
-Precedence: a frontmatter `abstract:` always wins; otherwise the shallowest
-matching heading is used and its section (heading through the next
-same-or-shallower heading) is removed from the body. Set it per target with a
-target-level `extract_sections:` key (sibling of `data:`):
-
-```yaml
-targets:
-  manuscript:
-    extract_sections: { abstract: [Abstract] }   # opt IN
-    data: { md_files: { content: paper.md } }
-
-  fancy:
-    extract_sections:
-      abstract: [Abstract, Summary]        # heading names to try
-      significance: [Significance]         # also lift another section
-    data: { ... }
-```
+**Title and section extraction** (`extract_title`, `extract_sections`): see `docs/extract_sections.md`.
 
 **Advanced Features**:
 - **Loop targets**: Mail merge functionality for generating multiple documents
@@ -113,10 +106,6 @@ Markmeld provides several special variables that are automatically available in 
 - `{today}`: Current date in YYYY-MM-DD format (e.g., "2025-10-31")
 - `{now}`: Current timestamp in Unix epoch format
 - `{target_name}`: Name of the current target being built
-
-**Cloud/backend only** (when building via Sciquill web application):
-- `{project_slug}`: URL-friendly slug of the project
-- `{project_name}`: Human-readable name of the project
 
 **Usage examples**:
 ```yaml
@@ -135,136 +124,23 @@ Variables use Python's `string.Template.safe_substitute()`, which means:
 
 ## Authormark author source
 
-A target (or the project root config) can pull its author/affiliation/CRediT
-block from the [authormark](https://authormark.databio.org) service instead of
-maintaining an inline author YAML block. Add a single key:
-
-```yaml
-# at the target level (or top level of _markmeld.yaml)
-authormark: bkb52l34jb523jk5bkdbj3        # a capability slug
-# or a full capability URL:
-# authormark: https://authormark.databio.org/p/bkb52l34jb523jk5bkdbj3
-```
-
-At build time, `MarkdownMelder.preprocess_authormark` fetches the server-rendered
-markmeld block and splits it in two:
-
-**Content keys** (`authors`, `affiliations`, `author_contributions`,
-`byline_latex`, `title`, `affiliations_latex`, ...) are merged into the target's
-`frontmatter_overrides`, which is precedence level 5 (highest). They override any
-leftover inline author block — authormark is the single source of truth when the
-key is set — and, because `frontmatter_overrides` feeds the global frontmatter,
-`title` also becomes pandoc metadata (`_global_frontmatter`), not just a Jinja
-variable. Note this beats a `title:` set in a paper's own markdown frontmatter;
-there is currently no local escape hatch short of removing the `authormark:` key.
-
-**The reserved `metadata` key** is promoted onto the target's config, so a paper
-can carry its own build settings:
-
-```yaml
-# in the authormark payload
-metadata:
-  extract_title: true
-```
-
-Only keys in `const.AUTHORMARK_ALLOWED_META_KEYS` (currently `extract_title` and
-`extract_sections`) are applied; anything else is dropped with a warning. This
-whitelist is a security boundary — `tgt.meta` is where `command`, `prebuild`, and
-`postbuild` live, and markmeld runs those as subprocesses, so a remote payload
-must never be able to set them. Widen the whitelist deliberately, key by key.
-Explicit local config wins: a target that already sets `extract_title` keeps its
-own value.
-
-**Base URL resolution** (highest first): `authormark_base_url` in config →
-`MM_AUTHORMARK_BASE_URL` env var → the deployed default. A bare slug is joined
-with the resolved base URL; a full URL is used directly.
-
-**Caching:** the [`authormark-client`](https://pypi) `DirCache` lives under
-`<cache_root>/authormark/` and is validated against the cheap `/p/<slug>/modified`
-endpoint, so unchanged papers are not re-downloaded. Pass `--force-refresh` (or
-`force_refresh=True` to `build_target`) to bypass the cache.
-
-**Failure handling:** an empty key, a 404, or an unreachable service with no
-cache cause `build_target` to return `None` (same as a failed google-doc
-preprocess). If the service is unreachable but a cached block exists, the cached
-block is used with a warning.
-
-**Migration:** delete the inline author YAML block from the source document and
-add the one `authormark:` key. No dual-path reconciliation is kept.
-
-**Dependency:** the `authormark-client` package is an optional extra
-(`pip install markmeld[authormark]` or `pip install authormark-client`). It is
-imported lazily, only when the `authormark:` key is present.
+See `docs/authormark.md`. The `const.AUTHORMARK_ALLOWED_META_KEYS` whitelist is a security boundary: an authormark payload must never set `command`, `prebuild` or `postbuild`.
 
 ## Bibliography (`bibliography`, `bib_source: gdrive`)
 
-`bibliography` is the one bibliography setting. Set it on the target, or on a
-target it inherits from (`inherit_from`), as a path or a list of paths:
-
-```yaml
-targets:
-  manuscript:
-    bibliography: references.bib    # relative: resolved against _defpath, then _workpath
-```
-
-At build time (`MarkdownMelder._apply_target_bibliography`) the value is
-resolved and put into `frontmatter_overrides`, so it beats every other metadata
-source, including a `bibliography:` line in a markdown file or Google Doc. A
-relative path that is not found under `_defpath`/`_workpath` stays relative for
-pandoc's `--resource-path`. When markmeld runs its own default pandoc command,
-it also appends the value as the last metadata block of the rendered markdown
-(pandoc keeps the later block), so it reaches pandoc whatever the Jinja
-template emits. markmeld never adds `--bibliography` to the default pandoc
-command. A custom `command:` gets nothing appended to its input; it may pass
-`{bibliography}` itself.
-
-A document's own `bibliography:` line is ordinary pandoc metadata. It is left
-in place and used when the target sets no `bibliography` (an empty value means
-none).
-
-`bibdb` is gone: a `bibdb` key, or `{bibdb}` in a `command:`, fails with
-"`bibdb` was renamed to `bibliography` (target X)".
-
-### Drive bibliography (`bib_source: gdrive`)
-
-A `type: google-doc` target can fill its `bibliography` from the project's
-Google Drive folder:
-
-```yaml
-targets:
-  research_strategy:
-    type: google-doc
-    bib_source: gdrive
-    bibliography: bib/ref.bib     # file name looked up in the Drive folder
-    data:
-      google_docs:
-        content: <doc id>
-        folder_id: <drive folder id>   # optional; else the first Doc's parent folder
-```
-
-On every build, `MarkdownMelder.preprocess_google_doc` asks Drive for each
-relative entry's md5 and downloads it into `<cache_root>/_project/bib/<name>`
-only when it changed (`MM | Bibliography ref.bib: downloaded|unchanged (Drive
-md5)` in the log). Every target of the project shares that one copy, and the
-entry is replaced by its absolute path. Absolute entries are local files and
-are not fetched. A `<name>.drive.json` sidecar records the Drive file id and
-folder.
-
-- The target setting decides the fetch, never a line inside the Doc.
-- `bib_source: gdrive` with no `bibliography`: the build fails.
-- File missing from the folder: the build fails. Drive unreachable: the cached
-  copy is used with a warning; with no cached copy the build fails.
-- Other `bib_source` values (sciquill's `lumenoia`) are ignored by markmeld.
+See `docs/bibliography.md`.
 
 ## Testing
 
-Tests are in `tests/` and use pytest. Key test files:
-- `test_markmeld.py`: Core functionality tests
-- `test_content_support.py`: Tests for different content input methods
+```bash
+pip install -e ".[test]"   # pytest plus the google and tables extras
+pytest                     # pandoc must be on PATH
+```
 
-Test data is in `tests/test_data/` with various configuration examples.
-Add any new tests into `tests/test_*.py` and use pytest to ruth them.
-
+- Tests live in `tests/test_*.py`; test data in `tests/test_data/`. Shared fakes are in `tests/fakes.py` and `tests/conftest.py`.
+- Inkscape is not needed: the SVG tests fake it. It is needed only to convert real SVG figures, for example when building demos.
+- The authormark tests that talk to a fake server are skipped unless `authormark-client`, `httpx` and `respx` are installed.
+- CI runs `.github/workflows/test.yml`: the shared ruff lint job, then `pip install ".[test]"` and `pytest -q` on Python 3.11 and 3.14.
 
 ## Using Markmeld 
 
@@ -368,10 +244,11 @@ for idx, result in results.items():
 ## Common Workflows
 
 ### Adding a New Feature
-1. Implement in appropriate module (`melder.py` for core logic, `cli.py` for CLI)
+1. Implement it in the module that owns that step (see Modules above): `inputs.py` for reading data sources, `melder.py` for target building, `cli.py` for flags, `google_drive/` for anything that talks to Google
 2. Add tests in `tests/`
-3. Lint and format with `ruff check . && ruff format .`
+3. Lint and format with `uvx ruff@0.17.8 check . && uvx ruff@0.17.8 format .`
 4. Run full test suite with `pytest`
+5. Document user-facing changes in `docs/` (navigation in `docs/docs.yml`)
 
 ### Debugging Template Issues
 1. Use `mm <target> -d` to dump the content object

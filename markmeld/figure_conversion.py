@@ -11,7 +11,7 @@ import logging
 import os
 import re
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .utilities import atomic_replace_target
@@ -21,8 +21,23 @@ _LOGGER = logging.getLogger(__name__)
 INKSCAPE_COMMAND = "inkscape"
 
 
+def outside_path(path: str) -> bool:
+    """True, with a warning, for an absolute figure path or one with a ``..`` part.
+
+    Such a path could read or write outside the project or the cache, so
+    figure handling skips it.
+    """
+    parts = PurePosixPath(path)
+    if parts.is_absolute() or ".." in parts.parts:
+        _LOGGER.warning(f"Skipping figure '{path}': absolute and '..' paths are not allowed")
+        return True
+    return False
+
+
 def extract_figure_paths(markdown_content: str) -> list[tuple[str, dict[str, Any]]]:
     """Extract all figure paths and their parameters from markdown content.
+
+    URLs, data URIs and paths that :func:`outside_path` refuses are left out.
 
     Returns:
         List of tuples (path, parameters_dict)
@@ -51,11 +66,11 @@ def extract_figure_paths(markdown_content: str) -> list[tuple[str, dict[str, Any
         path = match.group(1)
         figures.append((path, {"legend": None, "label": None}))
 
-    # Filter out URLs and data URIs, keep only local paths
+    # Keep only local paths inside the project
     local_figures = [
         (path, params)
         for path, params in figures
-        if not path.startswith(("http://", "https://", "data:"))
+        if not path.startswith(("http://", "https://", "data:")) and not outside_path(path)
     ]
 
     # Remove duplicates while preserving order
@@ -131,19 +146,17 @@ def update_figure_paths(markdown_content: str, path_mapping: dict[str, str]) -> 
     return updated
 
 
-def _refuse_fetch(url: str, *args: Any, **kwargs: Any) -> dict:
-    """weasyprint ``url_fetcher`` for table PDFs: no outside resources at all.
+def _table_url_fetcher() -> Any:
+    """weasyprint fetcher for table PDFs: ``data:`` URLs only.
 
     A table is HTML and CSS markmeld writes itself, with escaped cell text, so
-    it needs nothing from outside. Refusing every URL (``data:`` excepted)
-    stops a ``file:`` or ``http:`` URL that slipped in (for example through a
-    CSS value from a config) from reading server files or the network.
+    it needs nothing from outside. Refusing ``file:`` and ``http:`` stops a URL
+    that slipped in (for example through a CSS value from a config) from
+    reading server files or the network.
     """
-    if url.startswith("data:"):
-        from weasyprint import default_url_fetcher
+    from weasyprint.urls import URLFetcher
 
-        return default_url_fetcher(url, *args, **kwargs)
-    raise ValueError(f"table PDFs load no outside resources (refused {url[:80]})")
+    return URLFetcher(allowed_protocols=("data",))
 
 
 def convert_svg(svg_path: str, output_path: Path) -> bool:
@@ -223,6 +236,7 @@ def convert_csv(
     params: dict[str, Any],
     cite_numbers: Any = None,
     used_cite_numbers: dict[str, int] | None = None,
+    drop_empty_rows: bool = False,
 ) -> bool:
     """Convert CSV to PDF using weasyprint.
 
@@ -233,6 +247,8 @@ def convert_csv(
         cite_numbers: Optional callable returning ``{key: number}``; cells that
             cite ``@key`` print the number (see :mod:`markmeld.table_citations`).
         used_cite_numbers: Optional dict that receives the numbers printed.
+        drop_empty_rows: Leave out rows with no values (a Google Sheet's
+            CSV export has them).
 
     Returns:
         True if successful, False otherwise.
@@ -245,9 +261,10 @@ def convert_csv(
 
         from .table_citations import apply_table_citations
 
-        df = apply_table_citations(
-            pd.read_csv(csv_path), cite_numbers, Path(csv_path).name, used_cite_numbers
-        )
+        df = pd.read_csv(csv_path)
+        if drop_empty_rows:
+            df = df.dropna(how="all")
+        df = apply_table_citations(df, cite_numbers, Path(csv_path).name, used_cite_numbers)
         table_params = prepare_table_parameters(params, df)
         # Render to a sibling temp file, then atomically swap it in
         tmp_path = atomic_replace_target(output_path)
@@ -426,9 +443,9 @@ def df_to_pdf(
     )
 
     _LOGGER.info(f"  Generating PDF with dimensions: {fig_width_mm}mm x {fig_height_mm}mm")
-    HTML(string=css + df.to_html(index=False, escape=True), url_fetcher=_refuse_fetch).write_pdf(
-        output_file
-    )
+    HTML(
+        string=css + df.to_html(index=False, escape=True), url_fetcher=_table_url_fetcher()
+    ).write_pdf(output_file)
 
 
 def find_optimal_height(
@@ -453,7 +470,9 @@ def find_optimal_height(
             tr_padding_v,
             tr_padding_h,
         )
-        html = HTML(string=css + df.to_html(index=False, escape=True), url_fetcher=_refuse_fetch)
+        html = HTML(
+            string=css + df.to_html(index=False, escape=True), url_fetcher=_table_url_fetcher()
+        )
         return len(html.render().pages) == 1
 
     low, high = 10.0, 2000.0
@@ -537,7 +556,7 @@ def process_local_figures(markdown_content: str, defpath: str, cache_dir: Path) 
     """Process local figure references in markdown, converting SVGs and CSVs to PDFs.
 
     This is the main entry point for local figure conversion. It:
-    1. Extracts figure paths from the markdown
+    1. Extracts figure paths from the markdown (relative ones only)
     2. Resolves them against defpath
     3. Converts SVGs and CSVs to PDF (with caching)
     4. Rewrites markdown paths to point to the converted PDFs
@@ -562,18 +581,14 @@ def process_local_figures(markdown_content: str, defpath: str, cache_dir: Path) 
     if not convertible:
         return markdown_content
 
-    converted_dir = cache_dir / ".cache" / "local" / "converted"
-    digest_dir = cache_dir / ".cache" / "local" / "digest"
+    local_dir = cache_dir / ".cache" / "local"
+    converted_dir = local_dir / "converted"
+    digest_dir = local_dir / "digest"
 
     path_mapping: dict[str, str] = {}
 
     for fig_path, params in convertible:
-        # Resolve source path against defpath
-        if os.path.isabs(fig_path):
-            source_path = fig_path
-        else:
-            source_path = os.path.normpath(os.path.join(defpath, fig_path))
-
+        source_path = os.path.normpath(os.path.join(defpath, fig_path))
         if not os.path.exists(source_path):
             _LOGGER.warning(f"File not found: {source_path} (from {fig_path})")
             continue
@@ -582,6 +597,11 @@ def process_local_figures(markdown_content: str, defpath: str, cache_dir: Path) 
         pdf_relative = re.sub(r"\.(svg|csv)$", ".pdf", fig_path, flags=re.IGNORECASE)
         output_path = converted_dir / pdf_relative
         file_digest_path = digest_dir / (fig_path + ".md5")
+        if not all(
+            p.resolve().is_relative_to(local_dir.resolve()) for p in (output_path, file_digest_path)
+        ):
+            _LOGGER.error(f"Not converting {fig_path}: it would be written outside the cache")
+            continue
 
         if fig_lower.endswith(".svg"):
             if _needs_conversion(source_path, output_path, file_digest_path):

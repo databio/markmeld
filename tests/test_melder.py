@@ -89,8 +89,8 @@ class TestFrontmatterStructure:
         assert "test=Global Title" in result.melded_output
         assert result.melded_input["_global_frontmatter"]["dict"]["title"] == "Global Title"
 
-    def test_frontmatter_prefix_not_stripped_from_base(self, mm_target):
-        """frontmatter: {title: X} needs no legacy 'frontmatter_title' naming."""
+    def test_frontmatter_values_reach_template_and_global_frontmatter(self, mm_target):
+        """A target's frontmatter: {title: X} reaches the template and _global_frontmatter."""
         result = mm_target(
             "title={{ title }}\nfm_title={{ _global_frontmatter.dict.title }}",
             frontmatter={"title": "Clean Title"},
@@ -518,7 +518,7 @@ class TestFrontmatterDump:
     )
     def test_multiline_string_is_block_scalar(self, abstract):
         fm = {"title": "A title", "abstract": abstract}
-        raw = markmeld.melder.get_frontmatter_formats(fm)["raw"]
+        raw = markmeld.inputs.get_frontmatter_formats(fm)["raw"]
         assert "abstract: |\n" in raw
         assert yaml.safe_load(raw) == {**fm, "abstract": abstract + "\n"}
 
@@ -532,7 +532,7 @@ class TestFrontmatterDump:
         ],
     )
     def test_pandoc_reads_paragraphs(self, abstract):
-        fenced = markmeld.melder.get_frontmatter_formats({"abstract": abstract})["fenced"]
+        fenced = markmeld.inputs.get_frontmatter_formats({"abstract": abstract})["fenced"]
         meta = json.loads(
             subprocess.run(
                 ["pandoc", "-f", "markdown", "-t", "json", "-s"],
@@ -547,5 +547,5 @@ class TestFrontmatterDump:
 
     @pytest.mark.parametrize("title", ["A title", "A title\nwrapped"])
     def test_strings_without_paragraph_break_unchanged(self, title):
-        raw = markmeld.melder.get_frontmatter_formats({"title": title})["raw"]
+        raw = markmeld.inputs.get_frontmatter_formats({"title": title})["raw"]
         assert raw == yaml.dump({"title": title})

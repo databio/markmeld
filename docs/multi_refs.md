@@ -44,4 +44,4 @@ Note: Setting this to `true` may cause issues if `--citeproc` is specified after
 
 ## Try it
 
-The filter's [folder on GitHub](https://github.com/databio/markmeld/tree/cloud/markmeld/filters/multi-refs) has a sample document and its PDF output. See also this blog post: [Handling supplemental citations with pandoc](https://databio.org/posts/2021-09-22-pandoc_supplementary_citations/).
+The filter's [test folder on GitHub](https://github.com/databio/markmeld/tree/master/tests/test_data/multi_refs_filter) has a sample document and its PDF output. See also this blog post: [Handling supplemental citations with pandoc](https://databio.org/posts/2021-09-22-pandoc_supplementary_citations/).

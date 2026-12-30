@@ -1,10 +1,14 @@
 # Alternative commands
 
-The way markmeld works is that it uses your `jinja` template to integrate the content provided in a target's `data` section, and then it will pass the output of rendered template as `stdin` to an arbitrary command, which is specified in the target's `command` attribute. Typically, the rendered jinja template will produce markdown output, which we may call *melded output*, and markmeld then passes this to pandoc to convert to the final output to whatever output form, since markdown is the native input to pandoc. Because this use case is so common, markmeld has a default `command` attribute, which is this:
+The way markmeld works is that it uses your `jinja` template to integrate the content provided in a target's `data` section, and then it will pass the output of rendered template as `stdin` to an arbitrary command, which is specified in the target's `command` attribute. Typically, the rendered jinja template will produce markdown output, which we may call *melded output*, and markmeld then passes this to pandoc to convert to the final output to whatever output form, since markdown is the native input to pandoc. Because this use case is so common, a target with no `command` runs `pandoc`, with options built from the target's settings:
 
-```
-    command: pandoc --template "{latex_template}" --output "{output_file}"
-```
+- `latex_template`: adds `--template "{latex_template}"`.
+- `csl`: adds `--csl "{csl}"`.
+- `citeproc: true`: adds `--citeproc`. In a [citation group](citation_groups.md), markmeld adds the `consistent-citations` filter instead.
+- `lua_filters` (one path or a list): adds `--lua-filter` for each.
+- The bundled `unicode-symbols` filter is always added.
+- `output_file`: adds `-o "{output_file}"`.
+- `pandoc_extra_args` (one string or a list): added at the end, as written.
 
 If the intent of the target is to pass the rendered template output to pandoc like this, then you can simply omit the `command` and this will suffice for many targets. But, markmeld is really more flexible than this, and you can tweak it to do other things if you like. For example, you may not want to pass the input the pandoc. You may not even produce markdown from your jinja template. Or, you might want to run a different command, or not run a command at all. You can do all of this with markmeld. Here, we'll cover alternative commands, raw targets, and meta targets.
 

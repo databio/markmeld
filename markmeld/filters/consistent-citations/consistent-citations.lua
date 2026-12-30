@@ -19,12 +19,8 @@
 -- Google Sheet whose cells cite papers, and checks the numbers it printed in
 -- the table against citation_numbers_out (see markmeld/table_citations.py).
 
--- Require pandoc >= 2.1 (uses pandoc.utils.citeproc if >= 2.19.1, else shells out)
-if PANDOC_VERSION == nil then
-  error("ERROR: pandoc >= 2.1 required for consistent-citations filter")
-end
-
-local has_citeproc_api = PANDOC_VERSION >= {2,19,1}
+-- pandoc.utils.citeproc (in-process citeproc) exists since pandoc 2.19.1
+PANDOC_VERSION:must_be_at_least {2,19,1}
 
 -- True when the input already contains a top-level Div#refs written by the
 -- author (e.g. a Google Doc ending in "# References" + <div id="refs"></div>).
@@ -42,29 +38,11 @@ local function is_pagebreak(b)
   return false
 end
 
---- Run citeproc on a document, using the Lua API if available or shelling out.
+--- Run citeproc on a document, in-process.
 -- @param doc A pandoc document AST
 -- @return The document with citations resolved
 local function run_citeproc(doc)
-  if has_citeproc_api then
-    return pandoc.utils.citeproc(doc)
-  end
-  -- Fallback for pandoc < 2.19: use pandoc.utils.run_json_filter
-  -- to run pandoc --citeproc as a JSON-to-JSON filter
-  local bib = pandoc.utils.stringify(doc.meta.bibliography or "")
-  local csl = pandoc.utils.stringify(doc.meta.csl or "")
-  local args = {"--citeproc"}
-  if bib ~= "" then
-    table.insert(args, "--bibliography")
-    table.insert(args, bib)
-  end
-  if csl ~= "" then
-    table.insert(args, "--csl")
-    table.insert(args, csl)
-  end
-  -- run_json_filter sends the doc as JSON to the program and reads JSON back
-  local result = pandoc.utils.run_json_filter(doc, "pandoc", args)
-  return result
+  return pandoc.utils.citeproc(doc)
 end
 
 --- Collect citation keys from a document's Cite nodes in first-appearance order.

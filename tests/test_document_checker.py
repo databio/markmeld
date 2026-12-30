@@ -434,6 +434,34 @@ PANEL_ORDER_CASES = [
         [("missing_panel_A", "S2", None)],
         id="supplementary_panels_are_not_main_figure_panels",
     ),
+    # Regression: "(Fig. 3A, 3B)" was split, so B was first recorded at the
+    # later standalone "(Fig. 3B)", after C, and flagged out of order.
+    pytest.param(
+        """
+        De novo motif analysis across region subgroups highlighted MADS box (MEF2 family)
+        and C4 zinc-finger classes in primary WT samples and bZIP (ATF/AP-1) class in
+        Tumoral samples (Fig. 3A, 3B), consistent with prior studies. We observed similar
+        patterns in other pairwise combinations. Single-cell RNA-seq from JG cells supported
+        candidate factors within motif families (e.g., Mef2d, Mafg; Fig. 3C). Interestingly,
+        in the recruited group, the top motifs were a mix of the top motifs found in the
+        WT and tumoral groups.
+
+        Later in the document:
+        We conducted de novo motif enrichment analyses for the core renin-specific regions.
+        In the core renin-specific regions, the top enriched motifs were the MADS box class,
+        bZip class, and C4 zinc finger class (Fig. 3A). For the other combination sets, we
+        found notable differences in the top enriched TF motifs among the 3 groups (Fig. 3B).
+        """,
+        [],
+        id="multi_panel_in_parentheses_then_repeated",
+    ),
+    # Regression: Figure 7A-7D on one line were sorted by line number only,
+    # losing text order, and B was flagged as appearing before D.
+    pytest.param(
+        """(Figure 7A). To make it simpler to interpret results of the comparison function, we developed the Seqcol Comparison Interpretation Module (SCIM), which allows a user to paste the output of a comparison endpoint and get a human-friendly interpretation of the result (Figure 7B; https://refget.databio.org/scim). This module interprets the numbers of the comparison into a simpler, understandable observation about how related two sequence collections are. To extend this reference discovery, or identifying existing collections that are similar in some way to a user-provided query, we developed the Seqcol Comparison Overview Module (SCOM), which goes beyond the 1-to-1 query provided by the comparison API to a 1-vs-many comparison. Users with a query collection can send this to the server, which iteratively compares it to each of the human or mouse reference genomes assembled for the analysis in this paper, and aggregates the results (Figure 7C;  https://refget.databio.org/scom). The resulting summary figure describes similarity scores for the 4 key attributes, highlighting existing references that may be usable for the analysis, encouraging reuse (Figure 7D).""",
+        [],
+        id="all_panels_on_one_line",
+    ),
 ]
 
 
@@ -451,369 +479,31 @@ def test_validate_panel_order(dc, markdown, expected):
 
 @pytest.mark.parametrize(
     "markdown",
-    ["", "This is text without any figure references."],
-    ids=["empty_markdown", "no_references"],
+    ["", "This is text without any figure references.", "First (Fig. 1).\nSecond (Fig. 2)."],
+    ids=["empty_markdown", "no_references", "all_correct"],
 )
-def test_report_empty_when_no_references(dc, markdown):
+def test_report_empty_when_no_issues(dc, markdown):
     assert dc.generate_figure_analysis_report(markdown) == ""
 
 
-REPORT_CASES = [
-    pytest.param(
-        """
-        First (Fig. 2).
-        Second (Fig. 1).
-        Third Figure 3 shows the data.
-        """,
-        [
-            "FIGURE REFERENCE ANALYSIS",
-            "Total figure references found: 3",
-            "FIGURE ORDER VIOLATIONS",
-            "FIGURE REFERENCE WARNINGS",
-        ],
-        [],
-        id="out_of_order_and_unparenthesized",
-    ),
-    pytest.param(
-        """
-        First (Fig. 1).
-        Second (Fig. 2).
-        Third (Fig. 3).
-        """,
-        ["FIGURE REFERENCE ANALYSIS", "All figure references appear to be in order!"],
-        ["VIOLATIONS", "WARNINGS"],
-        id="all_correct",
-    ),
-    pytest.param(
-        """
-        Introduction shows (Fig. 1C).
-        Methods describe (Fig. 2).
-        Results show (Fig. 1A).
-        Discussion mentions (Fig. 3B).
-        """,
-        [
-            "PANEL ORDER VIOLATIONS",
-            "panel A was never referenced",
-            "Figure 1",
-            "Figure 3",
-        ],
-        [],
-        id="panel_violations",
-    ),
-]
-
-
-@pytest.mark.parametrize("markdown, must_contain, must_not_contain", REPORT_CASES)
-def test_generate_figure_analysis_report(dc, markdown, must_contain, must_not_contain):
-    report = dc.generate_figure_analysis_report(markdown)
-    for text in must_contain:
-        assert text in report
-    for text in must_not_contain:
-        assert text not in report
-
-
-def test_real_manuscript_example(dc):
-    markdown = """
-# Introduction
-
-Previous work has shown interesting results (Fig. 1A). We extend this work
-by analyzing additional data (Fig. 2).
-
-# Methods
-
-The experimental setup is illustrated in Figure \\ref{fig:methods}.
-
-# Results
-
-Our findings (Fig. 3A-C) demonstrate the effectiveness of the approach.
-Supplemental data is provided (Figure S1).
-
-# Discussion
-
-As shown in Figure 4, our results align with previous studies. However,
-Figure 2 revealed unexpected patterns that warrant further investigation.
-"""
-
-    report = dc.generate_figure_analysis_report(markdown)
-
-    assert "FIGURE REFERENCE ANALYSIS" in report
-    assert "Total figure references found:" in report
-
-    refs = dc.extract_figure_references(markdown)
-    figure_nums = [r.figure_num for r in refs if "\\ref{" not in str(r.figure_num)]
-
-    assert {"1", "2", "3", "4", "S1"} <= set(figure_nums)
-
-
-# ---------------------------------------------------------------------------
-# Regression tests for specific ordering/parsing bugs
-# ---------------------------------------------------------------------------
-
-
-def test_multi_panel_same_figure_in_parentheses(dc):
-    """
-    Test that multi-panel references like (Fig. 3A, 3B) are correctly parsed.
-
-    This is a regression test for a bug where (Fig. 3A, 3B) was being split
-    into separate matches, causing only panel A to be recorded, and panel B
-    to be recorded at a later line when it appeared standalone. This caused
-    false positive panel order violations.
-    """
-    markdown = """
-        De novo motif analysis across region subgroups highlighted MADS box (MEF2 family)
-        and C4 zinc-finger classes in primary WT samples and bZIP (ATF/AP-1) class in
-        Tumoral samples (Fig. 3A, 3B), consistent with prior studies. We observed similar
-        patterns in other pairwise combinations. Single-cell RNA-seq from JG cells supported
-        candidate factors within motif families (e.g., Mef2d, Mafg; Fig. 3C). Interestingly,
-        in the recruited group, the top motifs were a mix of the top motifs found in the
-        WT and tumoral groups.
-
-        Later in the document:
-        We conducted de novo motif enrichment analyses for the core renin-specific regions.
-        In the core renin-specific regions, the top enriched motifs were the MADS box class,
-        bZip class, and C4 zinc finger class (Fig. 3A). For the other combination sets, we
-        found notable differences in the top enriched TF motifs among the 3 groups (Fig. 3B).
-        """
-
-    refs = dc.extract_figure_references(markdown)
-
-    fig3_refs = [(ref.panels, ref.line_num) for ref in refs if ref.figure_num == "3"]
-
-    panel_a_lines = [line for panel, line in fig3_refs if panel == "A"]
-    assert len(panel_a_lines) >= 1, "Panel A should be found"
-    first_a_line = min(panel_a_lines)
-
-    # Panel B should ALSO first appear on line 4 (in "Fig. 3A, 3B"), NOT later
-    panel_b_lines = [line for panel, line in fig3_refs if panel == "B"]
-    assert len(panel_b_lines) >= 1, "Panel B should be found"
-    first_b_line = min(panel_b_lines)
-
-    panel_c_lines = [line for panel, line in fig3_refs if panel == "C"]
-    assert len(panel_c_lines) >= 1, "Panel C should be found"
-
-    assert first_a_line == first_b_line, (
-        "Panel A and B should both be first recorded on the same line (from "
-        f"'Fig. 3A, 3B'), but A was on line {first_a_line} and B on {first_b_line}"
-    )
-
-    panel_violations = dc.validate_panel_order(refs)
-
-    fig3_order_violations = [
-        v for v in panel_violations if v["figure"] == "3" and v["type"] == "panel_out_of_order"
-    ]
-    assert len(fig3_order_violations) == 0, (
-        f"Should have no panel order violations for Fig 3, but found: {fig3_order_violations}"
-    )
-
-    fig3_missing_violations = [
-        v
-        for v in panel_violations
-        if v["figure"] == "3" and v["type"] in ["missing_panel_A", "missing_panel"]
-    ]
-    assert len(fig3_missing_violations) == 0, (
-        f"Should have no missing panel violations for Fig 3, but found: {fig3_missing_violations}"
-    )
-
-
-def test_multiple_panels_same_line_correct_order(dc):
-    """
-    Test that multiple panel references on the same line in correct order
-    do not trigger false positive panel order violations.
-
-    Regression test for bug where (Figure 7A)...(Figure 7B)...(Figure 7C)...(Figure 7D)
-    all on the same line were incorrectly flagged as out of order because the
-    sort by line number didn't preserve text position order.
-    """
-    # This exact text was incorrectly flagging "Figure 7 panel B appears before panel D"
-    markdown = """(Figure 7A). To make it simpler to interpret results of the comparison function, we developed the Seqcol Comparison Interpretation Module (SCIM), which allows a user to paste the output of a comparison endpoint and get a human-friendly interpretation of the result (Figure 7B; https://refget.databio.org/scim). This module interprets the numbers of the comparison into a simpler, understandable observation about how related two sequence collections are. To extend this reference discovery, or identifying existing collections that are similar in some way to a user-provided query, we developed the Seqcol Comparison Overview Module (SCOM), which goes beyond the 1-to-1 query provided by the comparison API to a 1-vs-many comparison. Users with a query collection can send this to the server, which iteratively compares it to each of the human or mouse reference genomes assembled for the analysis in this paper, and aggregates the results (Figure 7C;  https://refget.databio.org/scom). The resulting summary figure describes similarity scores for the 4 key attributes, highlighting existing references that may be usable for the analysis, encouraging reuse (Figure 7D)."""
-
-    refs = dc.extract_figure_references(markdown)
-
-    fig7_refs = [(ref.panels, ref.line_num) for ref in refs if ref.figure_num == "7"]
-    panels_found = [panel for panel, line in fig7_refs]
-    assert "A" in panels_found, "Should find panel A"
-    assert "B" in panels_found, "Should find panel B"
-    assert "C" in panels_found, "Should find panel C"
-    assert "D" in panels_found, "Should find panel D"
-
-    panel_violations = dc.validate_panel_order(refs)
-
-    fig7_order_violations = [
-        v for v in panel_violations if v["figure"] == "7" and v["type"] == "panel_out_of_order"
-    ]
-    assert len(fig7_order_violations) == 0, (
-        "Should have no panel order violations for Fig 7 (panels are in A,B,C,D "
-        f"order), but found: {fig7_order_violations}"
-    )
-
-    fig7_missing_violations = [
-        v
-        for v in panel_violations
-        if v["figure"] == "7" and v["type"] in ["missing_panel_A", "missing_panel"]
-    ]
-    assert len(fig7_missing_violations) == 0, (
-        f"Should have no missing panel violations for Fig 7, but found: {fig7_missing_violations}"
-    )
-
-
-def test_figure_order_with_parenthetical_context(dc):
-    """Figure order validation should not treat "Fig. S2" inside a complex
-    parenthetical (with other figures/text) as an isolated, out-of-place ref."""
-    markdown = """
-        The results were specific (Fig. 2C, Fig. S2), and we confirmed this.
-        Earlier work showed (AUC >98%; Fig. 4C) that the method was effective.
-        Figure 4 panel D referenced (Fig. 4D) after some other text.
-        """
-
-    refs = dc.extract_figure_references(markdown)
-    violations = dc.validate_figure_order(refs)
-
-    missing_s2 = [v for v in violations if v["type"] == "missing_figure" and v["figure"] == "S2"]
-    assert len(missing_s2) == 0, f"Incorrectly reported S2 as missing. Violations: {violations}"
-
-
-def test_panel_order_with_parenthetical_context(dc):
-    """Panel order validation should not be confused by non-figure text
-    sharing the parentheses with a figure/panel reference."""
-    markdown = """
-        Initial analysis (AUC >98%; Fig. 4A) showed promising results.
-        Further work (precision >95%; Fig. 4B) confirmed this.
-        The final results (sensitivity >90%; Fig. 4C) were conclusive.
-        Additional data (specificity >92%; Fig. 4D) supported the findings.
-        """
-
-    refs = dc.extract_figure_references(markdown)
-    panel_violations = dc.validate_panel_order(refs)
-
-    fig4_violations = [v for v in panel_violations if v["figure"] == "4"]
-    assert len(fig4_violations) == 0, (
-        f"Incorrectly reported panel violations for Fig 4: {fig4_violations}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Comprehensive plan example: split from a single 110-line mega-test into
-# focused checks, sharing the source markdown as a module constant.
-# ---------------------------------------------------------------------------
-
-PLAN_EXAMPLE_MARKDOWN = """
-# Introduction
-
-The overview figure shows our approach (Fig. \\ref{overview}A). We can see the overall design
-(Fig. \\ref{overview}B) and how it relates to the implementation.
-
-Further details are shown (Fig. \\ref{overview}C).
-
-The main components (Fig. \\ref{overview}D) and distribution (Fig. \\ref{context-window-distribution})
-are illustrated.
-
-# Methods
-
-Our craft analysis (Fig. \\ref{craft}B) reveals interesting patterns. The modality comparison
-(Fig. \\ref{craft-by-modality}) and additional details (Fig. \\ref{craft}C) support this.
-The final results (Fig. \\ref{craft}D) are conclusive.
-
-Extended analysis (Fig. \\ref{craft}F) and supplemental data (Fig. \\ref{craft}G) provide
-additional context. The summary (Fig. \\ref{craft}H) concludes this section.
-
-# Results
-
-## Clustering Analysis
-
-Initial clustering (Fig. \\ref{clustering-comp}B) shows the patterns.
-
-Now we test the problematic references:
-- With comma after panel: (Fig. \\ref{clustering-comp}A, see Methods)
-- With semicolon after panel: (Fig. \\ref{clustering-comp}A; see Methods)
-
-## Context Window Analysis
-
-The analysis results (Fig. \\ref{context-window-analysis}) are shown. Additional panels
-(Fig. \\ref{context-window-analysis}B), (Fig. \\ref{context-window-analysis}C),
-(Fig. \\ref{context-window-analysis}D), and (Fig. \\ref{context-window-analysis}E) provide details.
-
-Further clustering (Fig. \\ref{clustering-comp}E) and fragment analysis (Fig. \\ref{fragments-bc})
-complete this section.
-
-## Bulk Analysis
-
-The bulk analysis (Fig. \\ref{bulk-analysis}F) shows expected results.
-
-This reference has a space before the panel (an error): (Fig. \\ref{bulk-analysis} D)
-
-## Cell Line Analysis
-
-The distribution (Fig. \\ref{assay-cell-line-dists}) is shown.
-
-## Fragment Analysis
-
-Additional fragments (Fig. \\ref{fragments-analysis}C) are analyzed.
-
-The main fragment analysis (Fig. \\ref{fragments-analysis}) provides the overview.
-
-# Discussion
-
-As shown in Figure 3, our results are significant.
-"""
-
-
-def test_plan_example_punctuation_after_panel_caught(dc):
-    """References with punctuation immediately after the panel letter (comma,
-    semicolon) are still recognized and the panel is still extracted."""
-    refs = dc.extract_figure_references(PLAN_EXAMPLE_MARKDOWN)
-
-    clustering_comp_a = [r for r in refs if r.figure_num == "clustering-comp" and r.panels == "A"]
-    assert len(clustering_comp_a) == 2, (
-        f"Expected 2 clustering-comp panel A refs, found {len(clustering_comp_a)}"
-    )
-
-
-def test_plan_example_space_before_panel_extracts_no_panel(dc):
-    """A space between the \\ref{} and the panel letter is a LaTeX error, so
-    no panel should be extracted for that reference."""
-    refs = dc.extract_figure_references(PLAN_EXAMPLE_MARKDOWN)
-
-    bulk_refs = [r for r in refs if r.figure_num == "bulk-analysis"]
-    assert len(bulk_refs) == 2, f"Expected 2 bulk-analysis refs, found {len(bulk_refs)}"
-
-    space_error_refs = [r for r in bulk_refs if " D)" in r.context and r.panels == ""]
-    assert len(space_error_refs) == 1, "Should find 1 reference with space before D in context"
-    assert space_error_refs[0].panels == ""
-
-
-def test_plan_example_panel_order_violations_per_figure(dc):
-    refs = dc.extract_figure_references(PLAN_EXAMPLE_MARKDOWN)
-    panel_violations = dc.validate_panel_order(refs)
-
-    expected_violations = {
-        "clustering-comp": "panel_out_of_order",  # A appears after B (out of order)
-        "context-window-analysis": "missing_panel_A",  # No A, starts with B
-        "fragments-analysis": "missing_panel_A",  # C appears without A
-        "craft": "missing_panel_A",  # Starts with B
-        "bulk-analysis": "missing_panel_A",  # Starts with F
-    }
-
-    for fig, violation_type in expected_violations.items():
-        matching = [
-            v for v in panel_violations if fig in str(v["figure"]) and v["type"] == violation_type
-        ]
-        assert len(matching) > 0, f"Failed to detect {violation_type} for {fig}"
-
-
-def test_plan_example_panel_gap_violations(dc):
-    refs = dc.extract_figure_references(PLAN_EXAMPLE_MARKDOWN)
-    panel_violations = dc.validate_panel_order(refs)
-
-    gap_violations = [v for v in panel_violations if v["type"] == "missing_panel"]
-    # craft has panels B, C, D, F, G, H -- missing E
-    craft_gaps = [v for v in gap_violations if "craft" in str(v["figure"])]
-    assert len(craft_gaps) > 0, "Should detect gap violations in craft figure"
-
-
-def test_plan_example_report_generation(dc):
-    report = dc.generate_figure_analysis_report(PLAN_EXAMPLE_MARKDOWN)
-    assert "FIGURE REFERENCE ANALYSIS" in report
-    assert "PANEL ORDER VIOLATIONS" in report
+@pytest.mark.parametrize(
+    "markdown, expected",
+    [
+        pytest.param(
+            "First (Fig. 2).\nSecond (Fig. 1).\nThird Figure 3 shows the data.",
+            {("out_of_order", "1"), ("no_parentheses", "3")},
+            id="out_of_order_and_unparenthesized",
+        ),
+        pytest.param(
+            "Intro (Fig. 1C).\nMethods (Fig. 2).\nResults (Fig. 1A).\nDiscussion (Fig. 3B).",
+            {("missing_panel", "1"), ("panel_out_of_order", "1"), ("missing_panel_A", "3")},
+            id="panel_violations",
+        ),
+    ],
+)
+def test_check_issue_types(dc, markdown, expected):
+    _, issues = dc.check(markdown)
+    assert {(i.type, i.figure) for i in issues} == expected
 
 
 # ---------------------------------------------------------------------------

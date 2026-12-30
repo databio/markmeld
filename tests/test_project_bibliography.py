@@ -8,7 +8,6 @@ setting decides the fetch, and every target of a project shares one copy under
 `<cache_root>/_project/bib/`.
 """
 
-import contextlib
 import hashlib
 import os
 from pathlib import Path
@@ -16,8 +15,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+pytest.importorskip("googleapiclient")
+
 from markmeld.const import GOOGLE_DOC_TARGET_TYPE, PROJECT_CACHE_SUBDIR
 from markmeld.exceptions import BibliographyFetchError
+
+from .fakes import fake_gdp
 
 BIB = b"@article{a, title={A}}\n"
 BIB_MD5 = hashlib.md5(BIB).hexdigest()
@@ -149,31 +152,21 @@ def test_fetch_records_drive_sidecar(gdp):
 DOC_MD = "Some text citing [@a].\n"
 
 
-class _FakeCacheManager:
-    def __init__(self, cache_root):
-        self.cache_root = Path(cache_root).resolve()
-
-    def doc_lock(self, doc_id):
-        return contextlib.nullcontext()
-
-
 def _fake_gdp_class(fetch, resolve_folder="PARENT"):
     """A GoogleDriveProcessor stand-in whose Docs are always unchanged."""
+    base = fake_gdp(DOC_MD, results={"skipped": ["fig.svg"]})
 
-    class _FakeGDP:
+    class _FakeGDP(base):
         instances = []
 
         def __init__(self, cache_root=".cache", **kwargs):
-            self.cache_manager = _FakeCacheManager(cache_root)
+            super().__init__(cache_root)
             self.fetch_project_bibliography = MagicMock(side_effect=fetch(self))
-            self._resolve_folder_id = MagicMock(return_value=resolve_folder)
+            self.resolve_folder_id = MagicMock(return_value=resolve_folder)
             _FakeGDP.instances.append(self)
 
         def project_bibliography_path(self, name):
-            return self.cache_manager.cache_root / PROJECT_CACHE_SUBDIR / "bib" / Path(name).name
-
-        def process_document_figures(self, doc_id, folder_id=None, **kwargs):
-            return {"document": DOC_MD, "results": {"skipped": ["fig.svg"]}}
+            return self.cache_root / PROJECT_CACHE_SUBDIR / "bib" / Path(name).name
 
     return _FakeGDP
 
@@ -237,7 +230,7 @@ def test_gdrive_target_without_folder_id_uses_first_docs_parent(tmp_path):
         out = mm.preprocess_google_doc(tgt)
 
     gdp = fake.instances[-1]
-    gdp._resolve_folder_id.assert_called_once_with("DOC1")
+    gdp.resolve_folder_id.assert_called_once_with("DOC1")
     gdp.fetch_project_bibliography.assert_called_once_with("bib/ref.bib", "PARENT", False)
     assert out.meta["bibliography"] == str(_project_bib(tmp_path))
 
@@ -257,7 +250,7 @@ def test_two_targets_of_one_project_read_the_same_bib(tmp_path):
     assert paths[0] == paths[1] == str(_project_bib(tmp_path))
 
 
-@pytest.mark.parametrize("cfg", [{}, {"bib_source": "lumenoia"}])
+@pytest.mark.parametrize("cfg", [{}, {"bib_source": "other"}])
 def test_non_gdrive_target_makes_no_drive_bib_call(tmp_path, cfg):
     fake = _fake_gdp_class(_ok_fetch)
     mm, tgt = _target(tmp_path, bibliography="bib/ref.bib", **cfg)
@@ -304,21 +297,6 @@ def test_gdrive_target_without_bibliography_fails(tmp_path, value, melder_log):
     with patch("markmeld.google_drive.GoogleDriveProcessor", fake):
         assert mm.preprocess_google_doc(tgt) is None
     assert "bib_source: gdrive needs a bibliography" in melder_log.text
-
-
-@pytest.fixture
-def melder_log(caplog):
-    """caplog wired straight to markmeld's logger (other tests turn off propagation)."""
-    import logging
-
-    from markmeld import melder
-
-    melder._LOGGER.addHandler(caplog.handler)
-    level = melder._LOGGER.level
-    melder._LOGGER.setLevel(logging.INFO)
-    yield caplog
-    melder._LOGGER.setLevel(level)
-    melder._LOGGER.removeHandler(caplog.handler)
 
 
 def test_gdrive_target_logs_the_check(tmp_path, melder_log):

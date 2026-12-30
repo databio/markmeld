@@ -3,6 +3,8 @@
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from markmeld.figure_conversion import (
     _compute_file_md5,
     _save_digest,
@@ -118,6 +120,12 @@ class TestUpdateFigurePaths:
         result = update_figure_paths(md, {"fig/other.svg": "/cache/fig/other.pdf"})
         assert result == md
 
+    def test_several_figures_with_and_without_parameters(self):
+        md = "![A](a.svg){width=10} and ![B](b.jpg) and ![C](c.svg){}"
+        mapping = {"a.svg": "a.pdf", "b.jpg": "b.pdf", "c.svg": "c.pdf"}
+        result = update_figure_paths(md, mapping)
+        assert result == "![A](a.pdf){width=10} and ![B](b.pdf) and ![C](c.pdf){}"
+
     def test_reference_style(self):
         md = "[fig1]: fig/diagram.svg"
         result = update_figure_paths(md, {"fig/diagram.svg": "/cache/fig/diagram.pdf"})
@@ -222,26 +230,34 @@ class TestProcessLocalFigures:
         mock_convert.assert_not_called()
         assert "diagram.pdf" in result
 
-    def test_absolute_paths(self, tmp_path):
-        svg_file = tmp_path / "diagram.svg"
-        svg_file.write_text("<svg></svg>")
+    @pytest.mark.parametrize("fig", ["../outside.csv", "ABS"])
+    def test_paths_outside_the_project_are_left_alone(self, tmp_path, fig):
+        """A figure path could read or write outside the project and its cache."""
+        (tmp_path / "outside.csv").write_text("a,b\n1,2\n")
+        project = tmp_path / "project"
+        project.mkdir()
+        fig = str(tmp_path / "outside.csv") if fig == "ABS" else fig
+        md = f"![table]({fig})"
+        with patch("markmeld.figure_conversion.convert_csv") as convert:
+            assert process_local_figures(md, str(project), project) == md
+        convert.assert_not_called()
+        assert [p.name for p in tmp_path.rglob("*") if p.is_file()] == ["outside.csv"]
 
-        abs_path = str(svg_file)
-        md = f"![diagram]({abs_path})"
 
-        mock_result = MagicMock()
-        mock_result.returncode = 0
+def test_local_csv_figure_converts_in_a_build_from_a_config_file(tmp_path):
+    """Figures resolve against the folder of the config file, not the file itself."""
+    pytest.importorskip("pandas")
+    pytest.importorskip("weasyprint")
+    from markmeld import MarkdownMelder, load_config_file
 
-        def fake_run(cmd, **kwargs):
-            for arg in cmd:
-                if arg.startswith("--export-filename="):
-                    pdf_path = Path(arg.split("=", 1)[1])
-                    pdf_path.parent.mkdir(parents=True, exist_ok=True)
-                    pdf_path.write_text("fake pdf")
-            return mock_result
-
-        with patch("markmeld.figure_conversion.subprocess.run", side_effect=fake_run):
-            result = process_local_figures(md, str(tmp_path), tmp_path)
-
-        assert abs_path not in result
-        assert ".pdf" in result
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "data.csv").write_text("a,b\n1,2\n")
+    (tmp_path / "doc.md").write_text("![My table](sub/data.csv)\n")
+    (tmp_path / "_markmeld.yaml").write_text(
+        "targets:\n  t:\n    output_file: out.md\n    command: cat > {output_file}\n"
+        "    data:\n      md_files:\n        content: doc.md\n"
+    )
+    cfg = load_config_file(str(tmp_path / "_markmeld.yaml"))
+    MarkdownMelder(cfg).build_target("t")
+    out = (tmp_path / "out.md").read_text()
+    assert "sub/data.pdf" in out and Path(out.split("(")[1].split(")")[0]).exists()

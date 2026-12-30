@@ -53,12 +53,6 @@ When you build any target in a group, markmeld automatically:
 | `bibliography-only: true` | Only the bibliography is rendered, no body text. Use for the references cited page. |
 | *(neither)* | Normal behavior: inline citations and bibliography both appear. |
 
-## In Sciquill
-
-In [Sciquill](https://sciquill.databio.org), the web app built on markmeld, each target has an optional **citation group** field. Targets with the same citation group value share a citation namespace. Set it to any string (e.g., `main`) on the targets you want grouped.
-
-The NSF and NIH grant project templates automatically set `citation_group: "main"` on the relevant targets when you apply them.
-
 ## How citation ordering works
 
 Citations are numbered by first appearance across all source files, in the order the targets are listed in the citation group. In the example above:
@@ -75,7 +69,7 @@ If project_summary cites `[@Alpha; @Beta]` and project_description cites `[@Beta
 
 ## Requirements
 
-- Pandoc 2.19+ (the feature uses `pandoc.utils.citeproc()` internally; for older pandoc, it falls back to `pandoc.utils.run_json_filter`)
+- Pandoc 2.19.1 or newer
 - A bibliography file (`.bib`) specified via `bibliography` in the target config
 - A CSL style specified via `csl` in the target config
 

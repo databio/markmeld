@@ -21,7 +21,6 @@ from .resource_manager import get_filter_path, list_filters
 from .utilities import get_file_open_cmd, load_config_wrapper
 
 tpl = """imports: null
-version: 1
 targets:
   target_name:
     jinja_template: null
@@ -226,7 +225,13 @@ def csv2pdf_main(argv) -> int:
     then calls the same `prepare_table_parameters` / `df_to_pdf` pipeline used
     during document builds.
     """
-    import pandas as pd
+    try:
+        import pandas as pd
+        import weasyprint  # noqa: F401
+    except ImportError as e:
+        sys.exit(
+            f'mm csv2pdf needs the tables extra ({e.name} is missing): pip install "markmeld[tables]"'
+        )
 
     from .figure_conversion import df_to_pdf, prepare_table_parameters
 
@@ -415,7 +420,7 @@ def main(test_args: dict[str, Any] | None = None) -> None:
                                     _LOGGER.info(
                                         f"Clearing cache for '{var_name}' document {doc_id}"
                                     )
-                                    doc_cache_root = cache_manager.cache_root / doc_id
+                                    doc_cache_root = cache_manager.doc_dir(doc_id)
                                     if doc_cache_root.exists():
                                         import shutil
 

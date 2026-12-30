@@ -79,9 +79,11 @@ targets:
       - complex_loop.yaml
 ```
 
-We just have to make sure the `output_file` variable uses the `assign_to` variable in some way (in this case, it's `{recipient}`). This will create a separate output, with a separate output file name, for each iteration of the loop. The jinja template specified in `md_template` should also use `recipient`, so that each output is unique.
+We just have to make sure the `output_file` variable uses the `assign_to` variable in some way (in this case, it's `{recipient}`). This will create a separate output, with a separate output file name, for each iteration of the loop. The jinja template specified in `jinja_template` should also use `recipient`, so that each output is unique.
 
 You thus produce multiple outputs with a single `mm` build call.
+
+Loop values are pasted into `output_file` and `command` as they are, and markmeld runs `command` in a shell. Loop only over data you trust: a value containing a quote or `;` can run another shell command.
 
 ## Example: Email mail merge
 
@@ -120,8 +122,9 @@ targets:
   links:
     jinja_template: letter.jinja
     output_file: "{today}_emails.html"
-    data_yaml:
-      - data.yaml
+    data:
+      yaml_globs_unkeyed:
+        - data.yaml
     command: |
       pandoc -o {output_file}
 ```

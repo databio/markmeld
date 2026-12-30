@@ -46,9 +46,9 @@ The `setup.py` (or `pyproject.toml`) file uses `entry_points` to map target fact
 
 **setup.py format:**
 ```python
-entry_points={
-    'markmeld.factories': [
-        'factory_name=packagename:my_function',
+entry_points = {
+    "markmeld.factories": [
+        "factory_name=packagename:my_function",
     ],
 }
 ```
@@ -97,6 +97,7 @@ cfg = {...}  # Full config including _cfg_file_path
 
 ```python
 from typing import Any, Dict
+
 
 def my_factory(vars: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     """Generate targets based on configuration."""

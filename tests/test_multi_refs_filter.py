@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+import markmeld
+
 PANDOC_PATH = shutil.which("pandoc")
 PANDOC_AVAILABLE = PANDOC_PATH is not None
 
@@ -25,7 +27,7 @@ def sample_files(test_dir):
     return {
         "sample": test_dir / "sample.md",
         "bib": test_dir / "bibliography.bib",
-        "filter": test_dir / "multi-refs.lua",
+        "filter": Path(markmeld.__file__).parent / "filters" / "multi-refs" / "multi-refs.lua",
     }
 
 
@@ -72,6 +74,11 @@ def test_multi_refs_bibliography_regardless_of_citeproc_position(
     assert "multi-refs" in content, "Multi-refs divs should be present (as class)"
     assert content.count("csl-entry") >= 7, "Should have >=7 reference entries"
     assert content.count("multi-refs") == 3, "Should have 3 multi-refs divs"
+    # Each section lists its own works: section 1 cites Kant, section 2 Altick,
+    # section 3 Trollope. One bibliography at the end would list them
+    # alphabetically (Altick before Kant) instead.
+    positions = [content.index(f"ref-{k}") for k in ("kant", "altick", "trollope")]
+    assert positions == sorted(positions), "References are not split by section"
 
     # Output should stay compact -- if all refs ended up in every section,
     # we'd see way more than ~3000 chars.

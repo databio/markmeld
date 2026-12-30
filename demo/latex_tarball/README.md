@@ -253,12 +253,10 @@ The generated `.tex` file already has the bibliography embedded as `\bibitem` en
 
 ## Requirements
 
-- **Build system**: Markmeld with relative path support (v2.0+)
 - **System tools**: `tar` and `gzip` (standard on Linux/macOS)
 - **Target system**: LaTeX distribution (TeX Live, MiKTeX, etc.)
 
 ## Further Reading
 
 - See `_markmeld.yaml` for complete configuration
-- Check main Sciquill documentation for markmeld usage
-- Review LaTeX tarball export plan for implementation details
+- See the markmeld documentation at https://docs.databio.org/markmeld/

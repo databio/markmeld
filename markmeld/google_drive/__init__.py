@@ -1,7 +1,7 @@
 """Google Drive integration for markmeld."""
 
 from .cache_manager import CloudCacheManager
-from .figure_converter import FigureConverter
+from .figures import FigureConverter
 from .processor import GoogleDriveProcessor, handle_drive_errors
 
 __all__ = [

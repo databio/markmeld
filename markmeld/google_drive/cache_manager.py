@@ -9,16 +9,20 @@ import hashlib
 import json
 import logging
 import os
-import shutil
-import time
+import re
+import threading
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..utilities import atomic_replace_target  # noqa: F401 (re-exported)
+from ..exceptions import OfflineError
+from ..utilities import atomic_replace_target
 
 _LOGGER = logging.getLogger(__name__)
+
+# The Doc lock files this thread holds (see CloudCacheManager.doc_lock)
+_held_locks = threading.local()
 
 
 class CloudCacheManager:
@@ -33,15 +37,15 @@ class CloudCacheManager:
         CACHE_VERSION: Current cache format version ("3.3").
         FILE_CATEGORIES: Mapping of category names to file extensions.
         CONVERSION_TARGETS: Mapping of source extensions to target extensions.
-        CACHE_SUBDIRS: Mapping of subdirectory type names to directory names.
+        CACHE_SUBDIRS: The subdirectories a Doc's cache may hold.
 
     Cache Structure:
         {cache_root}/
         ├── {doc_id_1}/
         │   ├── metadata.json     # Document metadata including folder_id
+        │   ├── fetch.json        # What each figure of the Doc was fetched to
         │   ├── docs/            # Downloaded markdown documents
         │   ├── converted/       # Document-referenced figures
-        │   ├── pdf/             # Bulk SVG→PDF conversion
         │   ├── digest/          # MD5 checksums for change detection
         │   └── csv/             # Downloaded CSV files
         └── {doc_id_2}/
@@ -64,17 +68,10 @@ class CloudCacheManager:
         # png, jpg, etc. don't need conversion
     }
 
-    # Cache subdirectory types
-    CACHE_SUBDIRS = {
-        "docs": "docs",  # Cached markdown documents
-        "converted": "converted",  # Modern: document-referenced figures
-        "pdf": "pdf",  # Legacy: bulk SVG folder processing
-        "digest": "digest",  # MD5 checksums for tracking changes
-        "csv": "csv",  # CSV data files
-        "fig": "fig",  # Cached figure source files (SVG, etc.)
-        "bib": "bib",  # Bibliography files
-        "sheets": "sheets",  # Google Sheets exported as CSV by fetch_document
-    }
+    # docs: the Doc's markdown; converted: PDFs pandoc reads; digest: what each
+    # PDF was made from; fig, csv: raw SVG and CSV figures; sheets: Google Sheets
+    # exported as CSV; bib: bibliographies
+    CACHE_SUBDIRS = {"docs", "converted", "digest", "csv", "fig", "bib", "sheets"}
 
     def __init__(self, cache_root: str | Path = ".cache", create_dirs: bool = True) -> None:
         """Initialize the CloudCacheManager.
@@ -86,8 +83,6 @@ class CloudCacheManager:
         # Ensure cache_root is resolved to absolute path
         self.cache_root = Path(cache_root).resolve()
         self.create_dirs = create_dirs
-        self._metadata_cache = {}  # In-memory cache for performance
-        self._cache_ttl = 300  # 5 minutes TTL
         _LOGGER.info(f"CloudCacheManager initialized with cache_root: {self.cache_root}")
 
         if self.create_dirs:
@@ -98,34 +93,87 @@ class CloudCacheManager:
             if not gitignore_path.exists():
                 gitignore_path.write_text("# Ignore all cache contents\n*\n")
 
+    def doc_dir(self, doc_id: str) -> Path:
+        """The folder that holds everything cached for one Doc.
+
+        Drive ids are letters, digits, ``-`` and ``_``; anything else (such as
+        ``../x`` from a config) is refused so it cannot leave the cache.
+        """
+        if not re.fullmatch(r"[\w-]+", str(doc_id)):
+            raise ValueError(f"Not a Google Drive id: {doc_id!r}")
+        return self.cache_root / doc_id
+
     @contextmanager
     def doc_lock(self, doc_id: str):
         """Serialize all cache writes for one Google Doc across threads/processes.
 
         ``flock`` locks belong to the open file description, so two threads
-        that each ``open()`` the lock file block each other too.
+        that each ``open()`` the lock file block each other too. A thread
+        that already holds the Doc's lock passes straight through, so calls
+        that each take the lock can call one another.
         """
-        lock_dir = self.cache_root / doc_id
-        lock_dir.mkdir(parents=True, exist_ok=True)
-        with open(lock_dir / ".lock", "w") as fh:
+        lock_path = self.doc_dir(doc_id) / ".lock"
+        held = _held_locks.__dict__.setdefault("paths", set())
+        if lock_path in held:
+            yield
+            return
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "w") as fh:
             fcntl.flock(fh, fcntl.LOCK_EX)
+            held.add(lock_path)
             try:
                 yield
             finally:
+                held.discard(lock_path)
                 fcntl.flock(fh, fcntl.LOCK_UN)
+
+    def cached_doc_path(self, doc_id: str) -> Path:
+        """The cached markdown of a Doc, as last fetched.
+
+        Raises:
+            OfflineError: The Doc was never fetched into this cache.
+        """
+        name = (self.load_metadata(doc_id) or {}).get("document", {}).get("filename")
+        path = self.doc_dir(doc_id) / "docs" / name if name else None
+        if path is None or not path.exists():
+            raise OfflineError(f"Google Doc {doc_id} is not in the cache (it was never fetched)")
+        return path
+
+    def cached_doc_text(self, doc_id: str) -> str:
+        """The cached markdown of a Doc (cleaned, figure paths untouched)."""
+        return self.cached_doc_path(doc_id).read_text(encoding="utf-8")
+
+    def load_fetch_manifest(self, doc_id: str) -> dict[str, Any] | None:
+        """``<doc>/fetch.json``, what each figure of the Doc was fetched to; None if never fetched."""
+        path = self.doc_dir(doc_id) / "fetch.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+    def save_fetch_manifest(self, doc_id: str, manifest: dict[str, Any]) -> None:
+        """Write ``<doc>/fetch.json``; leave the file alone when nothing changed."""
+        path = self.doc_dir(doc_id) / "fetch.json"
+        text = json.dumps(manifest, indent=2, sort_keys=True)
+        if path.exists() and path.read_text(encoding="utf-8") == text:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = atomic_replace_target(path)
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def get_cache_dir(self, doc_id: str, subdir_type: str) -> Path:
         """Get the cache directory path for a document and subdirectory type.
 
         Args:
             doc_id: The document ID.
-            subdir_type: Type of subdirectory (key from CACHE_SUBDIRS).
+            subdir_type: Type of subdirectory (one of CACHE_SUBDIRS).
 
         Returns:
             Path to the cache subdirectory.
 
         Raises:
-            ValueError: If subdir_type is not a valid CACHE_SUBDIRS key.
+            ValueError: If subdir_type is not in CACHE_SUBDIRS.
 
         Example:
             >>> get_cache_dir('doc123', 'docs')
@@ -133,10 +181,10 @@ class CloudCacheManager:
         """
         if subdir_type not in self.CACHE_SUBDIRS:
             raise ValueError(
-                f"Invalid subdir_type: {subdir_type}. Must be one of {list(self.CACHE_SUBDIRS.keys())}"
+                f"Invalid subdir_type: {subdir_type}. Must be one of {sorted(self.CACHE_SUBDIRS)}"
             )
 
-        cache_dir = self.cache_root / doc_id / self.CACHE_SUBDIRS[subdir_type]
+        cache_dir = self.doc_dir(doc_id) / subdir_type
 
         if self.create_dirs:
             cache_dir.mkdir(parents=True, exist_ok=True)
@@ -148,11 +196,14 @@ class CloudCacheManager:
 
         Args:
             doc_id: The document ID.
-            subdir_type: Type of subdirectory (key from CACHE_SUBDIRS).
+            subdir_type: Type of subdirectory (one of CACHE_SUBDIRS).
             filename: Name of the file (can include subdirectories).
 
         Returns:
             Full absolute path to the cached file.
+
+        Raises:
+            ValueError: ``filename`` would land outside the subdirectory.
 
         Example:
             >>> get_cache_path('doc123', 'docs', 'manuscript.md')
@@ -160,6 +211,8 @@ class CloudCacheManager:
         """
         cache_dir = self.get_cache_dir(doc_id, subdir_type)
         file_path = cache_dir / filename
+        if not file_path.resolve().is_relative_to(cache_dir.resolve()):
+            raise ValueError(f"{filename} is outside the cache folder {cache_dir}")
 
         # Ensure parent directory exists if we're creating nested paths
         if self.create_dirs and "/" in str(filename):
@@ -189,24 +242,6 @@ class CloudCacheManager:
             "size": None,
             "downloaded_at": None,
             "digest": None,
-        }
-
-    def _init_cache_stats(self) -> dict[str, Any]:
-        """Initialize empty cache statistics.
-
-        Returns:
-            Dictionary with all cache statistics set to zero/now.
-        """
-        return {
-            "total_files": 0,
-            "total_size": 0,
-            "figures_count": 0,
-            "csvs_count": 0,
-            "bibliographies_count": 0,
-            "conversions_successful": 0,
-            "conversions_failed": 0,
-            "conversions_pending": 0,
-            "last_updated": datetime.now().isoformat(),
         }
 
     def _get_file_category(self, filename: str) -> str | None:
@@ -295,7 +330,7 @@ class CloudCacheManager:
     def load_metadata(self, doc_id: str) -> dict[str, Any] | None:
         """Load document metadata from cache.
 
-        Only supports v3.0+ format. Includes in-memory caching for performance.
+        A cache written in another format is ignored (the cache is disposable).
 
         Args:
             doc_id: The document ID.
@@ -303,14 +338,7 @@ class CloudCacheManager:
         Returns:
             Metadata dictionary, or None if not found or invalid format.
         """
-        # Check in-memory cache first
-        cache_key = f"metadata_{doc_id}"
-        if cache_key in self._metadata_cache:
-            cached_time, cached_data = self._metadata_cache[cache_key]
-            if time.time() - cached_time < self._cache_ttl:
-                return cached_data
-
-        metadata_path = self.cache_root / doc_id / "metadata.json"
+        metadata_path = self.doc_dir(doc_id) / "metadata.json"
 
         if not metadata_path.exists():
             return None
@@ -325,12 +353,9 @@ class CloudCacheManager:
             _LOGGER.error(f"Cannot read metadata.json at {metadata_path}: {e}")
             return None
 
-        # Only support v3.0, v3.1, v3.2, and v3.3 formats
         cache_version = metadata.get("cache_version")
-        if cache_version not in ["3.0", "3.1", "3.2", "3.3"]:
-            _LOGGER.warning(
-                f"  Old cache format (v{cache_version}) detected - will rebuild cache with fresh download"
-            )
+        if cache_version != self.CACHE_VERSION:
+            _LOGGER.warning(f"  Cache format v{cache_version} is not current - will download fresh")
             return None
 
         # Validate required fields
@@ -339,21 +364,14 @@ class CloudCacheManager:
             _LOGGER.warning("  Invalid metadata structure - will rebuild cache")
             return None
 
-        # Reject legacy root-level fields (should be nested in 'document')
-        if any(k in metadata for k in ("doc_id", "doc_name", "folder_id")):
-            _LOGGER.warning("  Legacy metadata format detected - will rebuild cache")
-            return None
-
-        # Cache the result in memory
-        self._metadata_cache[cache_key] = (time.time(), metadata)
-
         return metadata
 
     def save_metadata(self, doc_id: str, metadata: dict[str, Any]) -> None:
-        """Save document metadata to cache as v3.3 format.
+        """Save document metadata to cache in the current format (CACHE_VERSION).
 
         Merges provided metadata with existing cached metadata to prevent
-        partial updates from corrupting existing data (like modified_time).
+        partial updates from corrupting existing data (like modified_time),
+        fills in every missing key, and recounts ``cache_stats``.
 
         Args:
             doc_id: The document ID.
@@ -362,7 +380,7 @@ class CloudCacheManager:
         Raises:
             IOError: If metadata file cannot be written.
         """
-        metadata_path = self.cache_root / doc_id / "metadata.json"
+        metadata_path = self.doc_dir(doc_id) / "metadata.json"
 
         # Load existing metadata from disk for merging
         existing = None
@@ -373,40 +391,23 @@ class CloudCacheManager:
             except (json.JSONDecodeError, IOError):
                 existing = None
 
-        # Merge with existing if both have proper v3.x structure
-        if existing and "document" in existing and "document" in metadata:
+        # Merge with existing if it has the v3.x structure
+        if existing and "document" in existing:
             # Copy non-null document fields from metadata to existing
-            for key, value in metadata["document"].items():
+            for key, value in metadata.get("document", {}).items():
                 if value is not None:
                     existing["document"][key] = value
             # Replace lists if metadata has content (preserves new items)
             for list_key in ("figures", "csvs", "bibliographies"):
-                if list_key in metadata and metadata[list_key]:
+                if metadata.get(list_key):
                     existing[list_key] = metadata[list_key]
-            # Update cache_stats
-            if "cache_stats" in metadata:
-                existing["cache_stats"] = metadata["cache_stats"]
             metadata = existing
 
-        # Ensure required structure exists
-        if "document" not in metadata:
-            metadata["document"] = self._init_document_metadata()
-        if "figures" not in metadata:
-            metadata["figures"] = []
-        if "csvs" not in metadata:
-            metadata["csvs"] = []
-        if "bibliographies" not in metadata:
-            metadata["bibliographies"] = []
-        if "cache_stats" not in metadata:
-            metadata["cache_stats"] = self._init_cache_stats()
-
-        # Always save as v3.3
+        metadata["document"] = {**self._init_document_metadata(), **metadata.get("document", {})}
+        for list_key in ("figures", "csvs", "bibliographies"):
+            metadata.setdefault(list_key, [])
+        self._update_cache_stats(metadata)
         metadata["cache_version"] = self.CACHE_VERSION
-
-        # Clean up any legacy root-level fields (doc_id, doc_name, folder_id should be in 'document')
-        for field in ("doc_id", "doc_name", "folder_id"):
-            if field in metadata:
-                del metadata[field]
 
         # Write to file
         metadata_path.parent.mkdir(parents=True, exist_ok=True)
@@ -419,10 +420,6 @@ class CloudCacheManager:
             tmp_path.unlink(missing_ok=True)
             _LOGGER.error(f"Failed to save metadata for {doc_id}: {e}")
             raise
-
-        # Update in-memory cache
-        cache_key = f"metadata_{doc_id}"
-        self._metadata_cache[cache_key] = (time.time(), metadata)
 
     def update_cached_file(
         self,
@@ -526,10 +523,6 @@ class CloudCacheManager:
             files_list.append(file_record)
             _LOGGER.info(f"Added new file record to metadata: {filename}")
 
-        # Update cache stats
-        self._update_cache_stats(metadata)
-
-        # Save updated metadata
         self.save_metadata(doc_id, metadata)
 
         _LOGGER.info(f"Cache metadata updated for {doc_id}")
@@ -543,8 +536,6 @@ class CloudCacheManager:
         drive_file_id: str | None = None,
         digest: str | None = None,
         reference_order: int | None = None,
-        first_reference_line: int | None = None,
-        reference_count: int | None = None,
         legend: str | None = None,
         label: str | None = None,
     ) -> None:
@@ -558,22 +549,10 @@ class CloudCacheManager:
             drive_file_id: Google Drive file ID (if from Drive).
             digest: MD5 hash of file content.
             reference_order: Order of first appearance in text.
-            first_reference_line: Line number of first reference.
-            reference_count: Total number of references.
             legend: Figure caption (markdown image alt-text).
             label: Figure id from \\label{...} in the alt-text.
         """
-        metadata = self.load_metadata(doc_id)
-        if not metadata:
-            # Initialize new metadata structure
-            metadata = {
-                "document": self._init_document_metadata(),
-                "figures": [],
-                "csvs": [],
-                "bibliographies": [],
-                "cache_stats": self._init_cache_stats(),
-                "cache_version": self.CACHE_VERSION,
-            }
+        metadata = self.load_metadata(doc_id) or {}
 
         # Determine file category
         category = self._get_file_category(filename)
@@ -597,10 +576,6 @@ class CloudCacheManager:
             file_record["digest"] = digest
         if reference_order is not None:
             file_record["reference_order"] = reference_order
-        if first_reference_line is not None:
-            file_record["first_reference_line"] = first_reference_line
-        if reference_count is not None:
-            file_record["reference_count"] = reference_count
         if legend is not None:
             file_record["legend"] = legend
         if label is not None:
@@ -610,27 +585,18 @@ class CloudCacheManager:
         if category == "figures":
             file_record["format"] = Path(filename).suffix[1:].lower()
 
-        # Add conversion placeholder if file type needs conversion
+        # Conversion placeholder: pending if the file type needs conversion
         ext = Path(filename).suffix[1:].lower()
-        if ext in self.CONVERSION_TARGETS:
-            file_record["conversion"] = {
-                "status": "pending",
-                "output_path": None,
-                "output_size": None,
-                "converted_at": None,
-                "error": None,
-            }
-        else:
-            file_record["conversion"] = {
-                "status": "skipped",
-                "output_path": None,
-                "output_size": None,
-                "converted_at": None,
-                "error": None,
-            }
+        file_record["conversion"] = {
+            "status": "pending" if ext in self.CONVERSION_TARGETS else "skipped",
+            "output_path": None,
+            "output_size": None,
+            "converted_at": None,
+            "error": None,
+        }
 
         # Update or append to category
-        existing_files = metadata[category]
+        existing_files = metadata.setdefault(category, [])
         existing = next((f for f in existing_files if f["filename"] == filename), None)
 
         if existing:
@@ -647,18 +613,29 @@ class CloudCacheManager:
             # Append new record
             existing_files.append(file_record)
 
-        # Update stats
-        self._update_cache_stats(metadata)
-
-        # Save metadata
         self.save_metadata(doc_id, metadata)
 
-        # Clear in-memory cache for this doc
-        cache_key = f"metadata_{doc_id}"
-        if cache_key in self._metadata_cache:
-            del self._metadata_cache[cache_key]
-
         _LOGGER.info(f"Successfully recorded cached file: {filename} in category {category}")
+
+    def record_document(self, doc_id: str, doc_path: Path, **fields: Any) -> None:
+        """Record a Doc's downloaded markdown (a file in ``docs/``) in metadata.json.
+
+        Args:
+            doc_id: Document ID.
+            doc_path: The cached markdown file.
+            fields: More ``document`` fields (doc_name, modified_time, folder_id, ...).
+        """
+        metadata = self.load_metadata(doc_id) or {}
+        metadata.setdefault("document", {}).update(
+            doc_id=doc_id,
+            filename=doc_path.name,
+            source_path=f"docs/{doc_path.name}",
+            size=doc_path.stat().st_size,
+            downloaded_at=datetime.now().isoformat(),
+            digest=self.compute_md5(doc_path),
+            **fields,
+        )
+        self.save_metadata(doc_id, metadata)
 
     def record_conversion(
         self,
@@ -712,95 +689,9 @@ class CloudCacheManager:
             "error": error,
         }
 
-        # Update stats
-        self._update_cache_stats(metadata)
-
-        # Save metadata
         self.save_metadata(doc_id, metadata)
 
-        # Clear in-memory cache
-        cache_key = f"metadata_{doc_id}"
-        if cache_key in self._metadata_cache:
-            del self._metadata_cache[cache_key]
-
         _LOGGER.debug(f"Recorded conversion for {filename}: {status}")
-
-    def enrich_with_figure_references(self, doc_id: str, doc_path: Path) -> None:
-        """Enrich figure metadata with text reference information.
-
-        Reads the cached markdown document and uses DocumentChecker to find
-        where each figure is referenced in the text, then updates figure
-        records with first_reference_line and reference_count.
-
-        Matching strategy: figures are matched by reference_order (the Nth
-        image definition) to figure_num (the N in "Figure N" in text).
-
-        Args:
-            doc_id: Document ID.
-            doc_path: Path to the cached markdown document.
-        """
-        from markmeld.document_checker import DocumentChecker
-
-        metadata = self.load_metadata(doc_id)
-        if not metadata or not metadata.get("figures"):
-            return
-
-        markdown_content = doc_path.read_text()
-        dc = DocumentChecker()
-        references = dc.extract_figure_references(markdown_content)
-
-        if not references:
-            return
-
-        # Group references by figure_num: {figure_num: [line_num, ...]}
-        ref_lines = {}
-        for ref in references:
-            ref_lines.setdefault(ref.figure_num, []).append(ref.line_num)
-
-        # Match figure records by reference_order to figure_num
-        updated = False
-        for fig_record in metadata["figures"]:
-            order = fig_record.get("reference_order")
-            if order is None:
-                continue
-
-            figure_num = str(order)
-            if figure_num not in ref_lines:
-                continue
-
-            lines = ref_lines[figure_num]
-            fig_record["first_reference_line"] = min(lines)
-            fig_record["reference_count"] = len(lines)
-            updated = True
-
-        if updated:
-            self.save_metadata(doc_id, metadata)
-            cache_key = f"metadata_{doc_id}"
-            if cache_key in self._metadata_cache:
-                del self._metadata_cache[cache_key]
-            _LOGGER.debug("Enriched figure metadata with reference info for %s", doc_id)
-
-    def get_cached_files_summary(self, doc_id: str) -> dict[str, Any]:
-        """Get summary of all cached files for a document.
-
-        Args:
-            doc_id: The document ID.
-
-        Returns:
-            Dictionary with document, figures, csvs, bibliographies,
-            and cache_stats, or empty dict if no metadata.
-        """
-        metadata = self.load_metadata(doc_id)
-        if not metadata:
-            return {}
-
-        return {
-            "document": metadata.get("document", {}),
-            "figures": metadata.get("figures", []),
-            "csvs": metadata.get("csvs", []),
-            "bibliographies": metadata.get("bibliographies", []),
-            "cache_stats": metadata.get("cache_stats", self._init_cache_stats()),
-        }
 
     def get_folder_id(self, doc_id: str) -> str | None:
         """Get the folder ID associated with a document from cached metadata.
@@ -815,118 +706,6 @@ class CloudCacheManager:
         if metadata and "document" in metadata:
             return metadata["document"].get("folder_id")
         return None
-
-    def ensure_directories(self, doc_id: str, subdirs: list[str] | None = None) -> None:
-        """Ensure cache directories exist for a document.
-
-        Args:
-            doc_id: The document ID.
-            subdirs: List of subdirectory types to create (None = all).
-        """
-        if subdirs is None:
-            subdirs = list(self.CACHE_SUBDIRS.keys())
-
-        for subdir_type in subdirs:
-            self.get_cache_dir(doc_id, subdir_type)
-
-    def clear_cache(self, doc_id: str | None = None, subdirs: list[str] | None = None) -> None:
-        """Clear cache for a specific document or all documents.
-
-        Args:
-            doc_id: Document ID to clear (None = clear all).
-            subdirs: Specific subdirectories to clear (None = all).
-        """
-
-        if doc_id is None:
-            # Clear entire cache
-            if self.cache_root.exists():
-                shutil.rmtree(self.cache_root)
-                if self.create_dirs:
-                    self.cache_root.mkdir(parents=True, exist_ok=True, mode=0o755)
-        else:
-            # Clear specific document
-            doc_cache_dir = self.cache_root / doc_id
-
-            if subdirs is None:
-                # Clear entire document cache
-                if doc_cache_dir.exists():
-                    shutil.rmtree(doc_cache_dir)
-            else:
-                # Clear specific subdirectories
-                for subdir_type in subdirs:
-                    subdir_path = doc_cache_dir / self.CACHE_SUBDIRS.get(subdir_type, subdir_type)
-                    if subdir_path.exists():
-                        shutil.rmtree(subdir_path)
-
-    def list_cached_documents(self) -> list[str]:
-        """List all document IDs with cache.
-
-        Returns:
-            Sorted list of document IDs.
-        """
-        if not self.cache_root.exists():
-            return []
-
-        doc_ids = []
-        for item in self.cache_root.iterdir():
-            if item.is_dir() and not item.name.startswith("."):
-                doc_ids.append(item.name)
-
-        return sorted(doc_ids)
-
-    def get_cache_size(self, doc_id: str | None = None) -> int:
-        """Get cache size in bytes for a document or all documents.
-
-        Args:
-            doc_id: Document ID (None = total cache size).
-
-        Returns:
-            Size in bytes.
-        """
-
-        def get_dir_size(path: Path) -> int:
-            total = 0
-            if path.exists():
-                for item in path.rglob("*"):
-                    if item.is_file():
-                        total += item.stat().st_size
-            return total
-
-        if doc_id is None:
-            return get_dir_size(self.cache_root)
-        else:
-            return get_dir_size(self.cache_root / doc_id)
-
-    def prune_cache(self, days_old: int = 30) -> list[str]:
-        """Remove cached documents older than specified days.
-
-        Args:
-            days_old: Remove documents not accessed in this many days.
-
-        Returns:
-            List of pruned document IDs.
-        """
-
-        cutoff_date = datetime.now() - timedelta(days=days_old)
-        pruned = []
-
-        for doc_id in self.list_cached_documents():
-            metadata = self.load_metadata(doc_id)
-
-            if metadata:
-                last_accessed = metadata.get("last_accessed")
-                if last_accessed:
-                    try:
-                        access_date = datetime.fromisoformat(last_accessed)
-                        if access_date < cutoff_date:
-                            doc_dir = self.cache_root / doc_id
-                            if doc_dir.exists():
-                                shutil.rmtree(doc_dir)
-                                pruned.append(doc_id)
-                    except (ValueError, TypeError):
-                        pass
-
-        return pruned
 
     def load_digest(self, doc_id: str, file_identifier: str) -> str | None:
         """Load stored digest from local filesystem.

@@ -6,6 +6,8 @@ for LaTeX/pandoc processing.
 
 import pytest
 
+pytest.importorskip("googleapiclient")
+
 from markmeld.google_drive.markdown_clean import (
     check_and_fix_latex_incompatible_chars,
     clean_escape_characters,

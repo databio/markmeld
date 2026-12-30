@@ -14,7 +14,11 @@ nav:
     - Create targets with factories: target_factories.md
     - Use remote templates: remote_templates.md
     - Use Google Docs as a source: google_drive_processor.md
+    - Set the bibliography: bibliography.md
     - Share citation numbers across documents: citation_groups.md
+    - Draw tables from CSV files and Sheets: table_figures.md
+    - Take the title and sections from the text: extract_sections.md
+    - Get authors from Authormark: authormark.md
     - Use as a Python library: use_as_library.md
   - Pandoc filters:
     - Figures: figczar.md

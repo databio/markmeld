@@ -102,16 +102,12 @@ def mm_target(tmp_path):
 
 
 @pytest.fixture
-def google_drive_processor():
+def google_drive_processor(tmp_path):
     """Factory fixture for a GoogleDriveProcessor with mocked Drive/Docs services.
 
     Usage:
         services = google_drive_processor()
-        services.drive.comments().list().execute.return_value = {"comments": []}
-        services.processor._check_for_active_changes("doc_id")
-
-        # save_to_disk / cache_root are forwarded to GoogleDriveProcessor:
-        services = google_drive_processor(save_to_disk=True, cache_root="/tmp/x")
+        services = google_drive_processor(cache_root="/tmp/x")  # default: under tmp_path
 
     Returns an object with `.processor`, `.drive` (mocked Drive service),
     and `.docs` (mocked Docs service) attributes. The `service_account.Credentials`
@@ -132,7 +128,7 @@ def google_drive_processor():
             self.drive = drive
             self.docs = docs
 
-    def _make(save_to_disk=False, cache_root=None, credentials_dict=None):
+    def _make(cache_root=None, credentials_dict=None):
         mock_drive_service = MagicMock()
         mock_docs_service = MagicMock()
 
@@ -155,10 +151,6 @@ def google_drive_processor():
         mock_creds_instance.service_account_email = "test@example.com"
         mock_creds.from_service_account_info.return_value = mock_creds_instance
 
-        kwargs = {"save_to_disk": save_to_disk}
-        if cache_root is not None:
-            kwargs["cache_root"] = cache_root
-
         processor = GoogleDriveProcessor(
             credentials_dict=credentials_dict
             or {
@@ -166,7 +158,8 @@ def google_drive_processor():
                 "project_id": "test",
                 "client_email": "test@example.com",
             },
-            **kwargs,
+            # Default to the test's own folder, so no test writes a cache into the repo.
+            cache_root=cache_root or str(tmp_path / ".cache"),
         )
 
         return _Services(processor, mock_drive_service, mock_docs_service)
@@ -189,3 +182,21 @@ def ccm(tmp_path):
         pytest.skip("Google Drive dependencies not installed")
 
     return CloudCacheManager(cache_root=tmp_path)
+
+
+@pytest.fixture
+def melder_log(caplog):
+    """caplog wired straight to the "markmeld" logger, which every markmeld module logs under.
+
+    The CLI (``mm``, ``mm csv2pdf``) sets up logmuse, which turns off propagation
+    on the "markmeld" logger, so plain caplog sees nothing after a CLI test.
+    """
+    import logging
+
+    logger = logging.getLogger("markmeld")
+    logger.addHandler(caplog.handler)
+    level = logger.level
+    logger.setLevel(logging.INFO)
+    yield caplog
+    logger.setLevel(level)
+    logger.removeHandler(caplog.handler)
