@@ -8,7 +8,7 @@ on:
   push:
     # Must equal this spoke's `ref` in hubs/databio/spokes.toml — the hub builds
     # that ref, so notifying from any other branch would rebuild the same bytes.
-    branches: [cloud]
+    branches: [master]
     paths:
       - 'docs/**'                            # the spoke's docs tree, docs.yml included
       - '.github/workflows/notify-docs.yml'  # so a notifier fix proves itself

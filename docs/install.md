@@ -1,15 +1,7 @@
 # Install
 
-Use some variant of:
-
 ```
 pip install markmeld
-```
-
-These docs describe the version under development, which has features that are not in the release on PyPI yet (0.3.0). To get it, install from GitHub:
-
-```
-pip install git+https://github.com/databio/markmeld@cloud
 ```
 
 ## Testing

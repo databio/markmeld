@@ -1,0 +1,33 @@
+name: test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+# A newer push to the same branch cancels the run still going for the older one.
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Shared org-wide lint job (ruff check + ruff format --check), using the
+  # ruff version pinned in pyproject.toml.
+  lint:
+    name: Lint
+    uses: databio/actions/.github/workflows/ruff.yml@master
+
+  test:
+    needs: lint
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: pandoc/actions/setup@v1
+      - run: pip install ".[test]"
+      - run: pytest -q
