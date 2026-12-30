@@ -53,7 +53,7 @@ docs = [
 mm = "markmeld.cli:main"
 
 [project.urls]
-Homepage = "http://markmeld.databio.org"
+Homepage = "https://docs.databio.org/markmeld/"
 
 [tool.hatch.version]
 path = "markmeld/__init__.py"

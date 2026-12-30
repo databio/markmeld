@@ -2,7 +2,7 @@
 
 Markmeld is a markdown melder. It merges yaml and markdown content using jinja2 templates. You configure markmeld with your content in computer-readable .md and .yaml files, and markmeld helps produce polished, publication-ready versions of your content, such as a PDF or HTML format. Markmeld is useful for many types of output document, including resumes, biosketches, manuscripts, proposals, books, and more. 
 
-Read the complete documentation at [markmeld.databio.org](https://markmeld.databio.org).
+Read the complete documentation at [docs.databio.org/markmeld](https://docs.databio.org/markmeld/).
 
 ## Abstract extraction
 

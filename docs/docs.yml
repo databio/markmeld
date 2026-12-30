@@ -1,0 +1,25 @@
+site_name: Markmeld
+nav:
+  - Getting started:
+    - Introduction: README.md
+    - Install: install.md
+    - Simple example tutorial: simple_example.md
+    - Configuration: config_specification.md
+  - How-to guides:
+    - Customize commands: commands.md
+    - Write jinja templates: jinja_template.md
+    - Use built-in resources: built_in_resources.md
+    - Import external files: imports.md
+    - Build many outputs from one target: multi_output_targets.md
+    - Create targets with factories: target_factories.md
+    - Use remote templates: remote_templates.md
+    - Use Google Docs as a source: google_drive_processor.md
+    - Share citation numbers across documents: citation_groups.md
+    - Use as a Python library: use_as_library.md
+  - Pandoc filters:
+    - Figures: figczar.md
+    - Marking changes: change_marker.md
+    - Multiple reference lists: multi_refs.md
+  - Reference:
+    - Changelog: changelog.md
+    - Support: https://github.com/databio/markmeld/issues

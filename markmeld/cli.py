@@ -46,7 +46,7 @@ def build_argparser() -> argparse.ArgumentParser:
         Configured argument parser ready for use.
     """
     banner = "%(prog)s - markdown melder"
-    additional_description = "\nhttps://markmeld.databio.org"
+    additional_description = "\nhttps://docs.databio.org/markmeld/"
 
     parser = VersionInHelpParser(
         prog="markmeld",
