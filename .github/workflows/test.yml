@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   # Shared org-wide lint job (ruff check + ruff format --check), using the
-  # ruff version pinned in pyproject.toml.
+  # lab's ruff version, set in databio/actions.
   lint:
     name: Lint
     uses: databio/actions/.github/workflows/ruff.yml@master

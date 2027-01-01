@@ -58,11 +58,6 @@ Issues = "https://github.com/databio/markmeld/issues"
 [tool.hatch.build.targets.wheel]
 packages = ["markmeld"]
 
-[dependency-groups]
-dev = [
-    "ruff==0.17.8",
-]
-
 [tool.ruff]
 line-length = 100
 

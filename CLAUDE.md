@@ -18,9 +18,9 @@ pytest
 # Run specific test
 pytest tests/test_markmeld.py::test_name
 
-# Lint and format with the ruff version pinned in pyproject.toml (used in CI)
-uvx ruff@0.17.8 check .
-uvx ruff@0.17.8 format .
+# Lint and format (CI uses the lab's ruff version, set in databio/actions)
+ruff check .
+ruff format .
 
 # Build demo documents
 cd demo
@@ -246,7 +246,7 @@ for idx, result in results.items():
 ### Adding a New Feature
 1. Implement it in the module that owns that step (see Modules above): `inputs.py` for reading data sources, `melder.py` for target building, `cli.py` for flags, `google_drive/` for anything that talks to Google
 2. Add tests in `tests/`
-3. Lint and format with `uvx ruff@0.17.8 check . && uvx ruff@0.17.8 format .`
+3. Lint and format with `ruff check . && ruff format .`
 4. Run full test suite with `pytest`
 5. Document user-facing changes in `docs/` (navigation in `docs/docs.yml`)
 
